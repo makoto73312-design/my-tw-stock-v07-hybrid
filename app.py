@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 # --- 1. 網頁核心外觀配置 ---
 st.set_page_config(page_title="台股雷達 V07.0 (P0無偏誤修正版)", page_icon="🇹🇼", layout="wide")
 st.title("🇹🇼 台股量化投資沙盒 V07.0 (P0 消除前視偏誤與真實複利回測版)")
-st.markdown("已完成 **P0 核心重構與資料對齊修復**：排除「同一 K 線偷看未來」、「當天看收盤當天成交」偏誤，修復總經時區對齊機制，並導入 **T+1 開盤成交、真實交易成本與複利資金曲線**。")
+st.markdown("已完成 **P0 核心重構與資料對齊修復**：排除「同一 K 線偷看未來」、「當天看收盤當天成交」偏誤，修復欄位自動清洗機制，並導入 **T+1 開盤成交、真實交易成本與複利資金曲線**。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -59,36 +59,40 @@ backtest_days = st.sidebar.slider("歷史回測天數設定", min_value=100, max
 enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「自由現金流 > 0」安全過濾", value=True)
 enable_earnings_shield = st.sidebar.checkbox("💣 啟用「3 天內發布財報」強制避險", value=True)
 
-# 輔助函式：清洗 yfinance 日期與多層欄位
-def clean_yf_df(df, col_name='Close'):
+# 🛠️ 核心修正：多層欄位自動智慧扁平化函式
+def fix_yf_columns(df):
     if df is None or df.empty:
-        return pd.DataFrame()
+        return df
     if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-    if col_name in df.columns:
-        res = df[[col_name]].copy()
-        res.columns = [col_name]
-        res.index = pd.to_datetime(pd.to_datetime(res.index).date)
-        return res
-    return pd.DataFrame()
+        found_level = None
+        for level in range(df.columns.nlevels):
+            level_vals = [str(c).title() for c in df.columns.get_level_values(level)]
+            if 'Close' in level_vals:
+                found_level = level
+                break
+        if found_level is not None:
+            df.columns = df.columns.get_level_values(found_level)
+        else:
+            df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+    df.columns = [str(c).title() for c in df.columns]
+    return df
 
-# --- 3. 🌐 V07 台股大環境與總經雷達 (修復時區對齊與日曆差異) ---
+# --- 3. 🌐 V07 台股大環境與總經雷達 ---
 @st.cache_data(ttl=1800)
 def fetch_tw_macro_dataframe():
     try:
         vix_raw = yf.Ticker("^VIX").history(period="2y")
         tw_raw = yf.Ticker("^TWII").history(period="2y")
         
-        vix_c = clean_yf_df(vix_raw, 'Close').rename(columns={'Close': 'VIX'})
-        tw_c = clean_yf_df(tw_raw, 'Close').rename(columns={'Close': 'TW_Close'})
+        vix_c = fix_yf_columns(vix_raw)[['Close']].rename(columns={'Close': 'VIX'})
+        tw_c = fix_yf_columns(tw_raw)[['Close']].rename(columns={'Close': 'TW_Close'})
         
-        if tw_c.empty or vix_c.empty:
-            raise ValueError("無法取得完整的大盤或 VIX 數據")
+        vix_c.index = pd.to_datetime(pd.to_datetime(vix_c.index).date)
+        tw_c.index = pd.to_datetime(pd.to_datetime(tw_c.index).date)
 
         tw_c['TW_MA200'] = tw_c['TW_Close'].rolling(200).mean()
         tw_c['Market_Bull'] = tw_c['TW_Close'] >= tw_c['TW_MA200']
         
-        # 靠左對齊台股開盤日，美股假日缺值以向前填補 (ffill) 處理
         df_macro = tw_c.join(vix_c, how='left').ffill().bfill().dropna()
         
         latest_vix = float(df_macro['VIX'].iloc[-1])
@@ -158,6 +162,7 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
 
 # --- 5. 技術指標計算 ---
 def calculate_indicators(df):
+    df = fix_yf_columns(df)
     high_low_diff = (df['High'] - df['Low']).replace(0, 0.001) 
     mf_multiplier = ((df['Close'] - df['Low']) - (df['High'] - df['Close'])) / high_low_diff
     df['價量動能流'] = (df['Volume'] * mf_multiplier / 1000).round(2)
@@ -196,14 +201,9 @@ def calculate_indicators(df):
 # --- 6. V07 P0 核心歷史回測引擎 ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
-    df_st = df_stock.copy()
-    if isinstance(df_st.columns, pd.MultiIndex):
-        df_st.columns = [c[0] if isinstance(c, tuple) else c for c in df_st.columns]
-    
-    # 統一洗淨個股日期為 00:00:00 (移除時區)
+    df_st = fix_yf_columns(df_stock.copy())
     df_st.index = pd.to_datetime(pd.to_datetime(df_st.index).date)
     
-    # Left join 個股交易日，缺值自動補齊
     valid_df = df_st.join(df_macro_input[['VIX', 'Market_Bull']], how='left').ffill().bfill().dropna().tail(days + 1).copy()
     if len(valid_df) < 10:
         return "⚠️ 數據不足", 0.0, 0.0, 0, "0.00", "❌ 不推薦", "🛑 數據不足", "-", "-", "-", [], [], [], valid_df, 0.0, 0.0
@@ -324,6 +324,7 @@ def process_single_stock_tw(raw_name, ticker, cloud_dict, backtest_days, df_macr
     try:
         df_stock = yf.download(ticker, period="2y", progress=False)
         if df_stock.empty: return [], {}, [], {}
+        df_stock = fix_yf_columns(df_stock)
         df_stock = calculate_indicators(df_stock)
         
         df_temp_clean = df_stock.dropna(subset=['Close'])
