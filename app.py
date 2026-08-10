@@ -9,17 +9,14 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
 # --- 1. 網頁核心外觀配置 ---
-st.set_page_config(page_title="台股雷達 V07.0 (P0無偏誤版)", page_icon="🇹🇼", layout="wide")
+st.set_page_config(page_title="台股雷達 V07.0 (P0無偏誤修正版)", page_icon="🇹🇼", layout="wide")
 st.title("🇹🇼 台股量化投資沙盒 V07.0 (P0 消除前視偏誤與真實複利回測版)")
-st.markdown("已完成 **P0 核心重構**：已排除「同一 K 線偷看未來」、「穿越時空總經」、「當天看收盤當天成交」三大偏誤，並導入 **T+1 開盤成交、真實交易成本與複利資金曲線**。")
+st.markdown("已完成 **P0 核心重構與資料對齊修復**：排除「同一 K 線偷看未來」、「當天看收盤當天成交」偏誤，修復總經時區對齊機制，並導入 **T+1 開盤成交、真實交易成本與複利資金曲線**。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
 
 GSHEET_URL = "https://docs.google.com/spreadsheets/d/1Gmy2iLCICdI5UtdfLW5o4brX3l-J3-ZfwSUSBrz4bfo/edit?usp=sharing"
-GOOGLE_FORM_ID = "1FAIpQLSfFyZVyj0gvInJomErH1shWrIClFF1CEjWKXtQJYkzxSgRcEg"
-ENTRY_TICKER_ID = "entry.40654407"
-ENTRY_NAME_ID = "entry.1671985547"
 
 @st.cache_data(ttl=60)
 def get_tickers_from_sheet(url):
@@ -28,7 +25,6 @@ def get_tickers_from_sheet(url):
             return "2330, 2317", {}
         csv_url = url.split("/edit")[0] + "/export?format=csv"
         df = pd.read_csv(csv_url, header=None)
-        
         tickers = df.iloc[:, 0].dropna().astype(str).str.strip().str.upper().tolist()
         custom_names_dict = {}
         if df.shape[1] > 1:
@@ -63,20 +59,37 @@ backtest_days = st.sidebar.slider("歷史回測天數設定", min_value=100, max
 enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「自由現金流 > 0」安全過濾", value=True)
 enable_earnings_shield = st.sidebar.checkbox("💣 啟用「3 天內發布財報」強制避險", value=True)
 
-# --- 3. 🌐 V07 台股大環境與總經雷達 (抓取歷史 2 年每日 VIX 與大盤數據以進行動態比對) ---
+# 輔助函式：清洗 yfinance 日期與多層欄位
+def clean_yf_df(df, col_name='Close'):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+    if col_name in df.columns:
+        res = df[[col_name]].copy()
+        res.columns = [col_name]
+        res.index = pd.to_datetime(pd.to_datetime(res.index).date)
+        return res
+    return pd.DataFrame()
+
+# --- 3. 🌐 V07 台股大環境與總經雷達 (修復時區對齊與日曆差異) ---
 @st.cache_data(ttl=1800)
 def fetch_tw_macro_dataframe():
     try:
-        vix_df = yf.Ticker("^VIX").history(period="2y")
-        tw_df = yf.Ticker("^TWII").history(period="2y")
+        vix_raw = yf.Ticker("^VIX").history(period="2y")
+        tw_raw = yf.Ticker("^TWII").history(period="2y")
         
-        vix_clean = vix_df[['Close']].rename(columns={'Close': 'VIX'})
-        tw_clean = tw_df[['Close']].rename(columns={'Close': 'TW_Close'})
-        tw_clean['TW_MA200'] = tw_clean['TW_Close'].rolling(200).mean()
-        tw_clean['Market_Bull'] = tw_clean['TW_Close'] >= tw_clean['TW_MA200']
+        vix_c = clean_yf_df(vix_raw, 'Close').rename(columns={'Close': 'VIX'})
+        tw_c = clean_yf_df(tw_raw, 'Close').rename(columns={'Close': 'TW_Close'})
         
-        df_macro = tw_clean.join(vix_clean, how='inner').dropna()
-        df_macro.index = pd.to_datetime(df_macro.index).tz_localize(None)
+        if tw_c.empty or vix_c.empty:
+            raise ValueError("無法取得完整的大盤或 VIX 數據")
+
+        tw_c['TW_MA200'] = tw_c['TW_Close'].rolling(200).mean()
+        tw_c['Market_Bull'] = tw_c['TW_Close'] >= tw_c['TW_MA200']
+        
+        # 靠左對齊台股開盤日，美股假日缺值以向前填補 (ffill) 處理
+        df_macro = tw_c.join(vix_c, how='left').ffill().bfill().dropna()
         
         latest_vix = float(df_macro['VIX'].iloc[-1])
         latest_bull = bool(df_macro['Market_Bull'].iloc[-1])
@@ -89,13 +102,13 @@ def fetch_tw_macro_dataframe():
             
         return df_macro, latest_vix, latest_bull, posture_auto
     except Exception:
-        dates = pd.date_range(end=datetime.now(), periods=500)
+        dates = pd.date_range(end=pd.Timestamp.now().normalize(), periods=500, freq='D')
         df_macro = pd.DataFrame({'VIX': 18.0, 'Market_Bull': True}, index=dates)
         return df_macro, 18.0, True, "🛡️ 標準平衡型 (預設)"
 
 df_macro, vix_score, is_tw_bull, market_posture = fetch_tw_macro_dataframe()
 
-# --- 4. 🏢 V07 台股公司基本面與新聞雷達 ---
+# --- 4. 🏢 V07 台股公司基本面雷達 ---
 @st.cache_data(ttl=3600)
 def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
     TW_NAMES_DICT = {
@@ -109,8 +122,7 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
     f_info = {
         "comp_name": comp_name if comp_name else "台灣個股", 
         "pe": "-", "fcf": "-", "rev_growth": "-", 
-        "is_fcf_positive": True, "near_earnings": False, 
-        "news_alert": "🟢 無異常", "quality_tag": "一般"
+        "is_fcf_positive": True, "near_earnings": False, "quality_tag": "一般"
     }
     try:
         tk = yf.Ticker(processed_id)
@@ -128,7 +140,6 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
             f_info["fcf"] = f"NT${fcf / 1e8:.1f}億"
             if fcf < 0: f_info["is_fcf_positive"] = False
         if rev_g is not None: f_info["rev_growth"] = f"{rev_g * 100:+.1f}%"
-        
         if (fcf is not None and fcf > 0) and (rev_g is not None and rev_g > 0.10):
             f_info["quality_tag"] = "🔥 財報雙強"
             
@@ -150,15 +161,11 @@ def calculate_indicators(df):
     high_low_diff = (df['High'] - df['Low']).replace(0, 0.001) 
     mf_multiplier = ((df['Close'] - df['Low']) - (df['High'] - df['Close'])) / high_low_diff
     df['價量動能流'] = (df['Volume'] * mf_multiplier / 1000).round(2)
-    df['主力籌碼'] = df['價量動能流'] # 兼容現有欄位命名
+    df['主力籌碼'] = df['價量動能流']
     
     df['MA5'] = df['Close'].rolling(5).mean()
-    df['MA10'] = df['Close'].rolling(10).mean()
     df['MA14'] = df['Close'].rolling(14).mean()
     df['MA20'] = df['Close'].rolling(20).mean()
-    df['MA21'] = df['Close'].rolling(21).mean()
-    df['MA30'] = df['Close'].rolling(30).mean()
-    df['50MA'] = df['Close'].rolling(50).mean()
     df['200MA'] = df['Close'].rolling(200).mean()
     df['ROC14'] = df['Close'].pct_change(14)
     
@@ -171,9 +178,6 @@ def calculate_indicators(df):
     df['RSI_14'] = 100 - (100 / (1 + rs))
     
     df['Vol_MA20'] = df['Volume'].rolling(20).mean()
-    df['主力籌碼_Q80'] = df['主力籌碼'].rolling(50).quantile(0.8)
-    df['主力籌碼_Q90'] = df['主力籌碼'].rolling(50).quantile(0.9)
-    df['主力籌碼_Q95'] = df['主力籌碼'].rolling(50).quantile(0.95)
     
     ema12 = df['Close'].ewm(span=12, adjust=False).mean()
     ema26 = df['Close'].ewm(span=26, adjust=False).mean()
@@ -184,31 +188,27 @@ def calculate_indicators(df):
     macd_shrink = [0] * len(df)
     hist = df['MACD_Hist'].values
     for i in range(1, len(df)):
-        if hist[i] < 0 and hist[i] > hist[i-1]:
-            macd_shrink[i] = macd_shrink[i-1] + 1
-        else:
-            macd_shrink[i] = 0
+        if hist[i] < 0 and hist[i] > hist[i-1]: macd_shrink[i] = macd_shrink[i-1] + 1
+        else: macd_shrink[i] = 0
     df['MACD_Shrink'] = macd_shrink
-
-    df['BB_Middle'] = df['MA20']
-    df['BB_Std'] = df['Close'].rolling(20).std()
-    df['BB_Upper'] = df['BB_Middle'] + (2 * df['BB_Std'])
-    df['BB_Lower'] = df['BB_Middle'] - (2 * df['BB_Std'])
-    df['BB_Bandwidth'] = (df['BB_Upper'] - df['BB_Lower']) / df['BB_Middle'].replace(0, 0.001)
-    df['BB_BW_Q15'] = df['BB_Bandwidth'].rolling(50).quantile(0.15)
     return df
 
-# --- 6. V07 P0 核心歷史回測引擎 (修復前視偏誤 / T+1成交 / 複利) ---
+# --- 6. V07 P0 核心歷史回測引擎 ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
     df_st = df_stock.copy()
-    df_st.index = pd.to_datetime(df_st.index).tz_localize(None)
+    if isinstance(df_st.columns, pd.MultiIndex):
+        df_st.columns = [c[0] if isinstance(c, tuple) else c for c in df_st.columns]
     
-    valid_df = df_st.join(df_macro_input[['VIX', 'Market_Bull']], how='inner').dropna().tail(days + 1).copy()
+    # 統一洗淨個股日期為 00:00:00 (移除時區)
+    df_st.index = pd.to_datetime(pd.to_datetime(df_st.index).date)
+    
+    # Left join 個股交易日，缺值自動補齊
+    valid_df = df_st.join(df_macro_input[['VIX', 'Market_Bull']], how='left').ffill().bfill().dropna().tail(days + 1).copy()
     if len(valid_df) < 10:
         return "⚠️ 數據不足", 0.0, 0.0, 0, "0.00", "❌ 不推薦", "🛑 數據不足", "-", "-", "-", [], [], [], valid_df, 0.0, 0.0
 
-    capital = 1.0 # 初始資金水準 100%
+    capital = 1.0
     has_position = False
     entry_price = 0.0
     entry_price_with_cost = 0.0
@@ -223,9 +223,9 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     vixs, m_bulls = valid_df['VIX'].values, valid_df['Market_Bull'].values
 
     s_ma_vals = valid_df['MA5'].values if "A:" in strategy_name else valid_df['MA14'].values
-    m200_vals, r14_vals, rsi_vals = valid_df['200MA'].values, valid_df['ROC14'].values, valid_df['RSI_14'].values
+    r14_vals, rsi_vals = valid_df['ROC14'].values, valid_df['RSI_14'].values
     vol_vals, vol_m20_vals = valid_df['Volume'].values, valid_df['Vol_MA20'].values
-    m_shrink_vals, m_hist_vals, m_flow_vals = valid_df['MACD_Shrink'].values, valid_df['MACD_Hist'].values, valid_df['主力籌碼'].values
+    m_shrink_vals, m_hist_vals = valid_df['MACD_Shrink'].values, valid_df['MACD_Hist'].values
 
     pending_buy_signal = False
 
@@ -233,13 +233,12 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
         date_str = dates[i].strftime('%Y-%m-%d')
         open_p, high_p, low_p, close_p = opens[i], highs[i], lows[i], closes[i]
         
-        # 逐日動態總經環境 (依據 Day T-1 當日總經狀態)
         vix_y, bull_y = vixs[i-1], m_bulls[i-1]
-        if vix_y >= 25 or not bull_y: rsi_max, vol_mult, dip_pct, rsi_min = 65, 1.40, -0.12, 25
-        elif vix_y <= 15 and bull_y: rsi_max, vol_mult, dip_pct, rsi_min = 75, 1.05, -0.07, 35
-        else: rsi_max, vol_mult, dip_pct, rsi_min = 70, 1.15, -0.07, 30
+        if vix_y >= 25 or not bull_y: rsi_max, vol_mult = 65, 1.40
+        elif vix_y <= 15 and bull_y: rsi_max, vol_mult = 75, 1.05
+        else: rsi_max, vol_mult = 70, 1.15
 
-        stop_loss_pct = 0.04 if "A:" in strategy_name else (0.05 if "B:" in strategy_name else 0.07)
+        stop_loss_pct = 0.04 if "A:" in strategy_name else 0.05
 
         # A. 盤中交易執行 (T+1 開盤價)
         if not has_position:
@@ -253,7 +252,6 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
                 trade_logs.append({"交易日期": date_str, "動作狀態": "🟢 買入進場 (BUY)", "執行價格": f"NT${entry_price:.2f}", "單筆報酬": "-"})
                 plot_buys.append((dates[i], entry_price))
         else:
-            # 依據截至 T-1 日已知最高價計算防守價位
             stop_price = highest_price_prior * (1 - stop_loss_pct)
             is_exit = False
             exit_price = 0.0
@@ -266,7 +264,7 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
                 exit_price_after_cost = exit_price * (1 - fee_rate - tax_rate)
                 trade_return = (exit_price_after_cost - entry_price_with_cost) / entry_price_with_cost
                 
-                capital *= (1 + trade_return) # 複利累積
+                capital *= (1 + trade_return)
                 if trade_return > 0: win_trades += 1; total_gross_profit += trade_return
                 else: total_gross_loss += abs(trade_return)
 
@@ -274,11 +272,11 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
                 trade_logs.append({"交易日期": date_str, "動作狀態": "🔴 賣出出場 (SELL)", "執行價格": f"NT${exit_price:.2f}", "單筆報酬": f"{trade_return*100:+.2f}%"})
                 plot_sells.append((dates[i], exit_price))
 
-        # B. 盤後訊號計算 (決定 T+1 日是否開盤進場)
+        # B. 盤後訊號計算
         if has_position:
             highest_price_prior = max(highest_price_prior, high_p)
         else:
-            c_p, sma_p, m200_p = closes[i], s_ma_vals[i], m200_vals[i]
+            c_p, sma_p = closes[i], s_ma_vals[i]
             r14_p, rsi_p = r14_vals[i], rsi_vals[i]
             vol_p, vol_m20_p = vol_vals[i], vol_m20_vals[i]
             m_shrink_p, m_hist_p = m_shrink_vals[i], m_hist_vals[i]
@@ -289,7 +287,7 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             elif "B:" in strategy_name:
                 if c_p > sma_p and vol_p > vol_m20_p * vol_mult: pending_buy_signal = True
 
-    total_return = capital - 1.0 # 複利總報酬
+    total_return = capital - 1.0
     final_win_rate = win_trades / total_trades if total_trades > 0 else 0.0
     profit_factor = total_gross_profit / total_gross_loss if total_gross_loss > 0 else (99.9 if total_gross_profit > 0 else 0.0)
     pf_str = "無限" if profit_factor == 99.9 else f"{profit_factor:.2f}"
@@ -321,12 +319,11 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
 
     return "📡 運算完畢", total_return, final_win_rate, total_trades, pf_str, stars, current_status, entry_price_str, sl_price_str, pnl_str, trade_logs, plot_buys, plot_sells, valid_df, entry_price, highest_price_prior * (1 - stop_loss_pct)
 
-# ⚡ 多線程 Worker 函數
+# ⚡ 多線程 Worker
 def process_single_stock_tw(raw_name, ticker, cloud_dict, backtest_days, df_macro_data, strategies):
     try:
         df_stock = yf.download(ticker, period="2y", progress=False)
         if df_stock.empty: return [], {}, [], {}
-        df_stock.columns = [col[0] if isinstance(col, tuple) else col for col in df_stock.columns]
         df_stock = calculate_indicators(df_stock)
         
         df_temp_clean = df_stock.dropna(subset=['Close'])
@@ -335,7 +332,6 @@ def process_single_stock_tw(raw_name, ticker, cloud_dict, backtest_days, df_macr
 
         stock_reports = []
         stock_details = {}
-        forward_reports = []
         
         for strat in strategies:
             radar, ret, win, trades, pf, stars, cur_status, entry_price_val, sl_price, pnl, t_logs, p_buys, p_sells, v_df, raw_entry, raw_sl = run_backtest_engine_v07(df_stock, df_macro_data, strat, backtest_days, fund_info)
@@ -346,7 +342,7 @@ def process_single_stock_tw(raw_name, ticker, cloud_dict, backtest_days, df_macr
                 "建議進場價(持股成本)": entry_price_val, "未實現損益": pnl, "嚴格防守價": sl_price,
                 "複利總報酬率": f"{ret * 100:+.2f}%", "歷史勝率": f"{win * 100:.1f}%", "交易次數": trades, "獲利因子": pf, "推薦指數": stars
             })
-        return stock_reports, stock_details, forward_reports, {}
+        return stock_reports, stock_details, [], {}
     except Exception:
         return [], {}, [], {}
 
@@ -363,8 +359,8 @@ col_v2.metric("台灣加權指數 (大盤)", "年線之上 (多頭)" if is_tw_bu
 col_v3.metric("系統動態總經姿態", market_posture)
 st.divider()
 
-if st.button("🚀 啟動 V07.0 台股全自動多因子掃描引擎 (⚡ 多線程 P0 無偏誤版)", use_container_width=True):
-    with st.spinner("正在啟動 ThreadPoolExecutor 多線程引擎進行 P0 無偏誤計算..."):
+if st.button("🚀 啟動 V07.0 台股全自動多因子掃描引擎 (⚡ 多線程 P0 修復版)", use_container_width=True):
+    with st.spinner("正在啟動 ThreadPoolExecutor 多線程引擎進行 P0 計算..."):
         master_report, strategies = [], ["A: 激進動能型", "B: 穩健波段型"]
         futures = []
         with ThreadPoolExecutor(max_workers=10) as executor:
@@ -384,7 +380,7 @@ if st.button("🚀 啟動 V07.0 台股全自動多因子掃描引擎 (⚡ 多線
         st.success("📊 V07.0 台股無偏誤回測計算完成！")
 
 # --- 9. 網頁分頁系統 ---
-tab_v07, tab_debug, tab_manage = st.tabs(["📊 倉位動作與複利總表", "🔍 歷史回測驗證", "➕ 雲端清單管理"])
+tab_v07, tab_debug = st.tabs(["📊 倉位動作與複利總表", "🔍 歷史回測驗證"])
 
 with tab_v07:
     if st.session_state.calculated:
@@ -409,7 +405,3 @@ with tab_debug:
             st.plotly_chart(fig, use_container_width=True)
             if not logs_df.empty: st.dataframe(logs_df, use_container_width=True, hide_index=True)
     else: st.info("💡 請先啟動掃描引擎。")
-
-with tab_manage:
-    st.header("➕ 線上新增台股至雲端清單")
-    st.info("功能維護中，可於 sidebar 直接貼上股票清單進行測試。")
