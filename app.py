@@ -9,9 +9,9 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 
 # --- 1. 網頁核心外觀配置 ---
-st.set_page_config(page_title="台股雷達 V07.1 (P1策略升級版)", page_icon="🇹🇼", layout="wide")
-st.title("🇹🇼 台股量化投資沙盒 V07.1 (P1 全策略補齊與防洗盤升級版)")
-st.markdown("已完成 **P1 策略邏輯大重構**：已補齊 A～E 五大策略，導入 **ATR 動態波動停損**、**CLV 收盤位置防假突破**、**D 策略抄底反轉確認** 與 **E 策略 50MA 趨勢保護**。")
+st.set_page_config(page_title="台股雷達 V07.2 (P2相對強弱版)", page_icon="🇹🇼", layout="wide")
+st.title("🇹🇼 台股量化投資沙盒 V07.2 (P2 相對強弱 Alpha 與基本面風控重構版)")
+st.markdown("已完成 **P2 篩選器重構**：已實裝 **$RS_{20}$ 相對強弱大盤濾網**、**FCF 三分法風險判定** 與 **財報前夕動態風險警示**。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -56,10 +56,8 @@ for t in raw_list:
         processed_tickers.append(t)
 
 backtest_days = st.sidebar.slider("歷史回測天數設定", min_value=100, max_value=500, value=300, step=50)
-enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「自由現金流 > 0」安全過濾", value=True)
-enable_earnings_shield = st.sidebar.checkbox("💣 啟用「3 天內發布財報」強制避險", value=True)
+enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「FCF 負值」強制攔截", value=True)
 
-# 🛠️ 專用欄位清洗函式
 def fix_yf_columns(df):
     if df is None or df.empty:
         return df
@@ -119,12 +117,12 @@ def fetch_tw_macro_dataframe():
         return df_macro, latest_vix, latest_bull, posture_auto
     except Exception:
         dates = pd.date_range(end=pd.Timestamp.now().normalize(), periods=500, freq='D')
-        df_macro = pd.DataFrame({'VIX': 18.0, 'Market_Bull': True}, index=dates)
+        df_macro = pd.DataFrame({'VIX': 18.0, 'Market_Bull': True, 'TW_Close': 20000.0}, index=dates)
         return df_macro, 18.0, True, "🛡️ 標準平衡型 (預設)"
 
 df_macro, vix_score, is_tw_bull, market_posture = fetch_tw_macro_dataframe()
 
-# --- 4. 🏢 V07 台股公司基本面雷達 ---
+# --- 4. 🏢 V07 台股基本面與 FCF 三分法風控 ---
 @st.cache_data(ttl=3600)
 def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
     TW_NAMES_DICT = {
@@ -138,7 +136,7 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
     f_info = {
         "comp_name": comp_name if comp_name else "台灣個股", 
         "pe": "-", "fcf": "-", "rev_growth": "-", 
-        "is_fcf_positive": True, "near_earnings": False, "quality_tag": "一般"
+        "fcf_status": "UNKNOWN", "near_earnings": False, "quality_tag": "一般"
     }
     try:
         tk = yf.Ticker(processed_id)
@@ -154,7 +152,13 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
         if pe is not None: f_info["pe"] = f"{pe:.1f}倍"
         if fcf is not None:
             f_info["fcf"] = f"NT${fcf / 1e8:.1f}億"
-            if fcf < 0: f_info["is_fcf_positive"] = False
+            if fcf < 0:
+                f_info["fcf_status"] = "NEGATIVE"
+            else:
+                f_info["fcf_status"] = "POSITIVE"
+        else:
+            f_info["fcf_status"] = "UNKNOWN"
+            
         if rev_g is not None: f_info["rev_growth"] = f"{rev_g * 100:+.1f}%"
         if (fcf is not None and fcf > 0) and (rev_g is not None and rev_g > 0.10):
             f_info["quality_tag"] = "🔥 財報雙強"
@@ -172,17 +176,14 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
         pass
     return f_info
 
-# --- 5. P1 技術指標升級 (含 ATR14 與 CLV 收盤強弱值) ---
+# --- 5. 技術指標計算 (含 ATR14, CLV 與相對強弱 RS) ---
 def calculate_indicators(df):
     df = fix_yf_columns(df)
     high_low_diff = (df['High'] - df['Low']).replace(0, 0.001) 
     mf_multiplier = ((df['Close'] - df['Low']) - (df['High'] - df['Close'])) / high_low_diff
     df['價量動能流'] = (df['Volume'] * mf_multiplier / 1000).round(2)
-    
-    # 收盤位置強弱值 (CLV: 0~1，代表收盤價位在大盤高低區間的位置)
     df['CLV'] = (df['Close'] - df['Low']) / high_low_diff
     
-    # 波動度真實區間 ATR14 (供動能動態停損使用)
     high_low = df['High'] - df['Low']
     high_close = (df['High'] - df['Close'].shift(1)).abs()
     low_close = (df['Low'] - df['Close'].shift(1)).abs()
@@ -190,11 +191,8 @@ def calculate_indicators(df):
     df['ATR14'] = tr.rolling(14).mean().fillna(df['Close'] * 0.03)
     
     df['MA5'] = df['Close'].rolling(5).mean()
-    df['MA10'] = df['Close'].rolling(10).mean()
     df['MA14'] = df['Close'].rolling(14).mean()
     df['MA20'] = df['Close'].rolling(20).mean()
-    df['MA21'] = df['Close'].rolling(21).mean()
-    df['MA30'] = df['Close'].rolling(30).mean()
     df['50MA'] = df['Close'].rolling(50).mean()
     df['200MA'] = df['Close'].rolling(200).mean()
     df['ROC14'] = df['Close'].pct_change(14)
@@ -224,22 +222,24 @@ def calculate_indicators(df):
     df['MACD_Shrink'] = macd_shrink
     return df
 
-# --- 6. V07 P1 核心回測引擎 (包含 A~E 策略全面優化與 ATR 停損) ---
+# --- 6. V07 P2 歷史回測引擎 (含 RS 相對強弱過濾) ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
     df_st = fix_yf_columns(df_stock.copy())
     df_st.index = pd.to_datetime(pd.to_datetime(df_st.index).date)
     
-    valid_df = df_st.join(df_macro_input[['VIX', 'Market_Bull']], how='left').ffill().bfill().dropna().tail(days + 1).copy()
+    valid_df = df_st.join(df_macro_input[['VIX', 'Market_Bull', 'TW_Close']], how='left').ffill().bfill().dropna().tail(days + 1).copy()
     if len(valid_df) < 10:
         return "⚠️ 數據不足", 0.0, 0.0, 0, "0.00", "❌ 不推薦", "🛑 數據不足", "-", "-", "-", [], [], [], valid_df, 0.0, 0.0
 
+    # 計算相對強弱 (個股 20 日報酬差 - 加權指數 20 日報酬差)
+    valid_df['Stock_Ret20'] = valid_df['Close'].pct_change(20)
+    valid_df['Macro_Ret20'] = valid_df['TW_Close'].pct_change(20)
+    valid_df['RS_20'] = valid_df['Stock_Ret20'] - valid_df['Macro_Ret20']
+
     capital = 1.0
     has_position = False
-    entry_price = 0.0
-    entry_price_with_cost = 0.0
-    current_stop_price = 0.0 # ATR 動態防守價
-    highest_price_prior = 0.0
+    entry_price, entry_price_with_cost, current_stop_price, highest_price_prior = 0.0, 0.0, 0.0, 0.0
     
     total_trades, win_trades = 0, 0
     total_gross_profit, total_gross_loss = 0.0, 0.0
@@ -250,13 +250,13 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     vixs, m_bulls = valid_df['VIX'].values, valid_df['Market_Bull'].values
 
     s_ma_vals = valid_df['MA5'].values if "A:" in strategy_name else (valid_df['MA14'].values if "B:" in strategy_name else valid_df['MA20'].values)
-    m50_vals = valid_df['50MA'].values
-    m200_vals = valid_df['200MA'].values
+    m50_vals, m200_vals = valid_df['50MA'].values, valid_df['200MA'].values
     r14_vals, rsi_vals = valid_df['ROC14'].values, valid_df['RSI_14'].values
     vol_vals, vol_m20_vals = valid_df['Volume'].values, valid_df['Vol_MA20'].values
     m_shrink_vals, m_hist_vals = valid_df['MACD_Shrink'].values, valid_df['MACD_Hist'].values
     clv_vals, atr_vals = valid_df['CLV'].values, valid_df['ATR14'].values
     pv_flow_vals, q80_vals = valid_df['價量動能流'].values, valid_df['動能流_Q80'].values
+    rs_vals = valid_df['RS_20'].values
 
     pending_buy_signal = False
 
@@ -272,7 +272,6 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
         atr_p = atr_vals[i-1]
         atr_multiplier = 2.0 if "C:" in strategy_name else 1.5
 
-        # A. 盤中交易執行 (T+1 開盤價進場)
         if not has_position:
             if pending_buy_signal:
                 has_position = True
@@ -280,14 +279,12 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
                 entry_price = open_p * (1 + slippage)
                 entry_price_with_cost = entry_price * (1 + fee_rate)
                 highest_price_prior = open_p
-                # 初始化 ATR 動態停損價
                 current_stop_price = entry_price - (atr_multiplier * atr_p)
                 
                 total_trades += 1
                 trade_logs.append({"交易日期": date_str, "動作狀態": "🟢 買入進場 (BUY)", "執行價格": f"NT${entry_price:.2f}", "單筆報酬": "-"})
                 plot_buys.append((dates[i], entry_price))
         else:
-            # 依據最高價持續向上推升 ATR 移動停損線
             new_trailing_stop = highest_price_prior - (atr_multiplier * atr_p)
             current_stop_price = max(current_stop_price, new_trailing_stop)
             
@@ -310,7 +307,6 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
                 trade_logs.append({"交易日期": date_str, "動作狀態": "🔴 賣出出場 (SELL)", "執行價格": f"NT${exit_price:.2f}", "單筆報酬": f"{trade_return*100:+.2f}%"})
                 plot_sells.append((dates[i], exit_price))
 
-        # B. 盤後訊號計算 (決定 T+1 日是否進場)
         if has_position:
             highest_price_prior = max(highest_price_prior, high_p)
         else:
@@ -319,33 +315,30 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             vol_p, vol_m20_p = vol_vals[i], vol_m20_vals[i]
             m_shrink_p, m_hist_p = m_shrink_vals[i], m_hist_vals[i]
             m_hist_y = m_hist_vals[i-1]
-            pv_flow_p, q80_p = pv_flow_vals[i], q80_vals[i]
+            pv_flow_p, q80_p, rs_p = pv_flow_vals[i], q80_vals[i], rs_vals[i]
             m50_y = m50_vals[i-3] if i >= 3 else m50_p
 
-            # --------------------- 策略條件大重構 ---------------------
+            # --------------------- 策略條件大重構 (含 RS > 0 強勢過濾) ---------------------
             if "A:" in strategy_name:
-                # 激進動能型
                 if (m_shrink_p >= 1 or (m_hist_p > m_hist_y and m_hist_p > 0)) and r14_p > 0 and rsi_p < rsi_max:
                     pending_buy_signal = True
                     
             elif "B:" in strategy_name:
-                # 穩健波段型 (增加 CLV > 0.65 防強上影線假突破)
-                if c_p > sma_p and vol_p > vol_m20_p * vol_mult and clv_p >= 0.65:
+                # 要求 RS > 0 (跑贏大盤) 且收高
+                if c_p > sma_p and vol_p > vol_m20_p * vol_mult and clv_p >= 0.65 and rs_p > 0:
                     pending_buy_signal = True
                     
             elif "C:" in strategy_name:
-                # 槓桿強勢型 (要求 CLV > 0.70 強勢收高)
-                if c_p > sma_p and vol_p > vol_m20_p * (vol_mult * 1.1) and clv_p >= 0.70:
+                # 槓桿強勢型 (要求 RS > 0.02 強烈跑贏大盤)
+                if c_p > sma_p and vol_p > vol_m20_p * (vol_mult * 1.1) and clv_p >= 0.70 and rs_p > 0.02:
                     pending_buy_signal = True
                     
             elif "D:" in strategy_name:
-                # 均值回歸抄底型 (破底翻反轉確認: 遠低於年線 + RSI超賣 + 當日收紅K)
                 if m200_p > 0 and (c_p - m200_p)/m200_p <= dip_pct and rsi_p < 35 and m_shrink_p >= 1 and c_p > opens[i]:
                     pending_buy_signal = True
                     
             elif "E:" in strategy_name:
-                # 價量動能流跟隨型 (流量突破 + 50MA 趨勢保護)
-                if pv_flow_p > q80_p and pv_flow_p > 0 and c_p > m50_p and m50_p >= m50_y:
+                if pv_flow_p > q80_p and pv_flow_p > 0 and c_p > m50_p and m50_p >= m50_y and rs_p > 0:
                     pending_buy_signal = True
 
     total_return = capital - 1.0
@@ -372,13 +365,14 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
         sl_price_str = "-"
         pnl_str = "-"
 
-    if enable_earnings_shield and fund_info["near_earnings"] and "HOLD" in current_status:
-        current_status = "💣 財報前夕/強制避險 (CASH)"
-        
-    if enable_fcf_filter and not fund_info["is_fcf_positive"] and "HOLD" in current_status:
-        current_status = "⚠️ 現金流不良/阻擋持股 (CASH)"
+    # --------------------- P2 風控評級重構 ---------------------
+    if enable_fcf_filter and fund_info["fcf_status"] == "NEGATIVE" and "HOLD" in current_status:
+        current_status = "⚠️ 現金流赤字/風控阻擋 (CASH)"
 
-    return "📡 運算完畢", total_return, final_win_rate, total_trades, pf_str, stars, current_status, entry_price_str, sl_price_str, pnl_str, trade_logs, plot_buys, plot_sells, valid_df, entry_price, current_stop_price
+    latest_rs = rs_vals[-1] * 100 if len(rs_vals) > 0 else 0.0
+    rs_tag = f"{latest_rs:+.1f}%"
+
+    return "📡 運算完畢", total_return, final_win_rate, total_trades, pf_str, stars, current_status, entry_price_str, sl_price_str, pnl_str, trade_logs, plot_buys, plot_sells, valid_df, entry_price, current_stop_price, rs_tag
 
 # ⚡ 多線程 Worker
 def process_single_stock_tw(raw_name, ticker, cloud_dict, backtest_days, df_macro_data, strategies):
@@ -396,11 +390,17 @@ def process_single_stock_tw(raw_name, ticker, cloud_dict, backtest_days, df_macr
         stock_details = {}
         
         for strat in strategies:
-            radar, ret, win, trades, pf, stars, cur_status, entry_price_val, sl_price, pnl, t_logs, p_buys, p_sells, v_df, raw_entry, raw_sl = run_backtest_engine_v07(df_stock, df_macro_data, strat, backtest_days, fund_info)
+            radar, ret, win, trades, pf, stars, cur_status, entry_price_val, sl_price, pnl, t_logs, p_buys, p_sells, v_df, raw_entry, raw_sl, rs_tag = run_backtest_engine_v07(df_stock, df_macro_data, strat, backtest_days, fund_info)
             stock_details[(raw_name, strat)] = {"logs": pd.DataFrame(t_logs), "buys": p_buys, "sells": p_sells, "v_df": v_df}
+            
+            # 財報風險標籤
+            earn_warn = "💣 財報前夕(謹慎)" if fund_info["near_earnings"] else "🟢 正常"
+            fcf_disp = fund_info["fcf"] if fund_info["fcf_status"] != "UNKNOWN" else "❓ 數據缺失"
+
             stock_reports.append({
                 "台股代號": raw_name, "公司名稱": fund_info["comp_name"], "當前股價": f"NT${current_close:.2f}", 
-                "策略手法": strat, "倉位狀態": cur_status, "基本面評價": fund_info["quality_tag"],
+                "策略手法": strat, "倉位狀態": cur_status, "大盤 Alpha (RS20)": rs_tag,
+                "自由現金流": fcf_disp, "財報前夕警示": earn_warn,
                 "建議進場價(持股成本)": entry_price_val, "未實現損益": pnl, "ATR動態防守價": sl_price,
                 "複利總報酬率": f"{ret * 100:+.2f}%", "歷史勝率": f"{win * 100:.1f}%", "交易次數": trades, "獲利因子": pf, "推薦指數": stars
             })
@@ -421,8 +421,8 @@ col_v2.metric("台灣加權指數 (大盤)", "年線之上 (多頭)" if is_tw_bu
 col_v3.metric("系統動態總經姿態", market_posture)
 st.divider()
 
-if st.button("🚀 啟動 V07.1 台股全自動多因子掃描引擎 (⚡ 五大策略全開與 ATR 升級版)", use_container_width=True):
-    with st.spinner("正在啟動 ThreadPoolExecutor 多線程引擎進行 P1 策略矩陣運算..."):
+if st.button("🚀 啟動 V07.2 台股全自動多因子掃描引擎 (⚡ P2 相對強弱與風控升級版)", use_container_width=True):
+    with st.spinner("正在啟動 ThreadPoolExecutor 多線程引擎進行 P2 矩陣運算..."):
         master_report, strategies = [], ["A: 激進動能型", "B: 穩健波段型", "C: 槓桿強勢型", "D: 均值回歸抄底型", "E: 價量動能流跟隨型"]
         futures = []
         with ThreadPoolExecutor(max_workers=10) as executor:
@@ -439,7 +439,7 @@ if st.button("🚀 啟動 V07.1 台股全自動多因子掃描引擎 (⚡ 五大
                 
         st.session_state.final_df = pd.DataFrame(master_report)
         st.session_state.calculated = True
-        st.success("📊 V07.1 台股五大優化策略掃描完成！")
+        st.success("📊 V07.2 台股相對強弱與多因子過濾計算完成！")
 
 # --- 9. 網頁分頁系統 ---
 tab_v07, tab_debug = st.tabs(["📊 倉位動作與複利總表", "🔍 歷史回測驗證"])
@@ -448,7 +448,7 @@ with tab_v07:
     if st.session_state.calculated:
         st.dataframe(st.session_state.final_df, use_container_width=True, hide_index=True)
     else:
-        st.info("💡 請按下上方「🚀 啟動 V07.1 台股全自動多因子掃描引擎」按鈕開始運算。")
+        st.info("💡 請按下上方「🚀 啟動 V07.2 台股全自動多因子掃描引擎」按鈕開始運算。")
 
 with tab_debug:
     if st.session_state.calculated:
@@ -463,7 +463,7 @@ with tab_debug:
             fig.add_trace(go.Scatter(x=v_df.index, y=v_df['Close'], mode='lines', name='收盤價', line=dict(color='lightgrey', width=1.5)))
             if len(buys) > 0: fig.add_trace(go.Scatter(x=[b[0] for b in buys], y=[b[1] for b in buys], mode='markers', name='🟢 BUY (T+1成交)', marker=dict(symbol='triangle-up', size=12, color='#00FF00')))
             if len(sells) > 0: fig.add_trace(go.Scatter(x=[s[0] for s in sells], y=[s[1] for s in sells], mode='markers', name='🔴 SELL (ATR防守離場)', marker=dict(symbol='triangle-down', size=12, color='#FF0000')))
-            fig.update_layout(title=f"<b>台股 {debug_ticker} - {debug_strat} V07.1 軌跡圖</b>", template="plotly_dark")
+            fig.update_layout(title=f"<b>台股 {debug_ticker} - {debug_strat} V07.2 軌跡圖</b>", template="plotly_dark")
             st.plotly_chart(fig, use_container_width=True)
             if not logs_df.empty: st.dataframe(logs_df, use_container_width=True, hide_index=True)
     else: st.info("💡 請先啟動掃描引擎。")
