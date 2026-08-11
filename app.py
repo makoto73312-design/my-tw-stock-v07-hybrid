@@ -9,9 +9,9 @@ import traceback
 from datetime import datetime
 
 # --- 1. 網頁核心外觀配置 ---
-st.set_page_config(page_title="台股雷達 V07.3 (P3解包完全修復版)", page_icon="🇹🇼", layout="wide")
-st.title("🇹🇼 台股量化投資沙盒 V07.3 (P3 機構級統計與全防護版)")
-st.markdown("已完成 **P3 評估重構與解包除錯**：實裝 **Expectancy 期望值**、**CAGR**、**MDD**、**Sharpe** 與 **MAE/MFE 診斷**。")
+st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.0 (正式版)", page_icon="🇹🇼", layout="wide")
+st.title("🇹🇼 台股量化投資沙盒 V07.0 (機構級多因子無偏誤量化系統)")
+st.caption("🚀 已實裝 **V07 核心機構架構**：消除前視偏誤、T+1開盤成交、ATR動態停損、RS20相對強弱Alpha與 Expectancy/CAGR/MDD/Sharpe 機構級統計診斷。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -283,7 +283,6 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
         open_p, high_p, low_p, close_p = opens[i], highs[i], lows[i], closes[i]
         
         vix_y, bull_y = vixs[i-1], m_bulls[i-1]
-        # 🛠️ 核心修復：補齊 dip_pct 變數名稱
         if vix_y >= 25 or not bull_y: rsi_max, vol_mult, dip_pct = 65, 1.40, -0.15
         elif vix_y <= 15 and bull_y: rsi_max, vol_mult, dip_pct = 75, 1.05, -0.08
         else: rsi_max, vol_mult, dip_pct = 70, 1.15, -0.10
@@ -496,7 +495,7 @@ col_v2.metric("台灣加權指數 (大盤)", "年線之上 (多頭)" if is_tw_bu
 col_v3.metric("系統動態總經姿態", market_posture)
 st.divider()
 
-if st.button("🚀 啟動 V07.3 台股全自動多因子掃描引擎", use_container_width=True):
+if st.button("🚀 啟動 V07.0 台股全自動多因子掃描引擎", use_container_width=True):
     st.session_state.debug_logs = []
     logs = st.session_state.debug_logs
     logs.append(f"🟢 [1] 解析股票代號清單 (共 {len(processed_tickers)} 檔): {processed_tickers[:5]}...")
@@ -533,7 +532,7 @@ if st.button("🚀 啟動 V07.3 台股全自動多因子掃描引擎", use_conta
     st.session_state.calculated = True
     st.success(f"🎉 掃描完成！已呈現 {len(st.session_state.final_df)} 筆報告！")
 
-# 🐛 系統診斷 Log 展示區塊
+# 🐛 系統診斷 Log 展示區塊 (預設折疊)
 if st.session_state.get("debug_logs"):
     with st.expander("🐛 系統診斷日誌", expanded=False):
         st.code("\n".join(st.session_state.debug_logs), language="text")
@@ -545,13 +544,14 @@ with tab_v07:
     if st.session_state.calculated:
         st.dataframe(st.session_state.final_df, use_container_width=True, hide_index=True)
     else:
-        st.info("💡 請按下上方「🚀 啟動 V07.3 台股全自動多因子掃描引擎」按鈕開始運算。")
+        st.info("💡 請按下上方「🚀 啟動 V07.0 台股全自動多因子掃描引擎」按鈕開始運算。")
 
 with tab_debug:
     if st.session_state.calculated:
         col_tk, col_st = st.columns(2)
-        with col_tk: debug_ticker = st.selectbox("🎯 選擇台股代號", raw_list)
-        with col_st: debug_strat = st.selectbox("🔮 選擇策略", ["A: 激進動能型", "B: 穩健波段型", "C: 槓桿強勢型", "D: 均值回歸抄底型", "E: 價量動能流跟隨型"])
+        # 加入 key 綁定以避免第一次選取時觸發頁面跳轉
+        with col_tk: debug_ticker = st.selectbox("🎯 選擇台股代號", raw_list, key="tw_debug_tk")
+        with col_st: debug_strat = st.selectbox("🔮 選擇策略", ["A: 激進動能型", "B: 穩健波段型", "C: 槓桿強勢型", "D: 均值回歸抄底型", "E: 價量動能流跟隨型"], key="tw_debug_st")
         db_key = (debug_ticker, debug_strat)
         if db_key in st.session_state.detail_db:
             data_pack = st.session_state.detail_db[db_key]
@@ -560,7 +560,7 @@ with tab_debug:
             fig.add_trace(go.Scatter(x=v_df.index, y=v_df['Close'], mode='lines', name='收盤價', line=dict(color='lightgrey', width=1.5)))
             if len(buys) > 0: fig.add_trace(go.Scatter(x=[b[0] for b in buys], y=[b[1] for b in buys], mode='markers', name='🟢 BUY (T+1成交)', marker=dict(symbol='triangle-up', size=12, color='#00FF00')))
             if len(sells) > 0: fig.add_trace(go.Scatter(x=[s[0] for s in sells], y=[s[1] for s in sells], mode='markers', name='🔴 SELL (ATR防守離場)', marker=dict(symbol='triangle-down', size=12, color='#FF0000')))
-            fig.update_layout(title=f"<b>台股 {debug_ticker} - {debug_strat} V07.3 軌跡圖</b>", template="plotly_dark")
+            fig.update_layout(title=f"<b>台股 {debug_ticker} - {debug_strat} V07.0 軌跡圖</b>", template="plotly_dark")
             st.plotly_chart(fig, use_container_width=True)
             if not logs_df.empty: st.dataframe(logs_df, use_container_width=True, hide_index=True)
     else: st.info("💡 請先啟動掃描引擎。")
