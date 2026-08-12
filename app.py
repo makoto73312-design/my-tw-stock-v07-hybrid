@@ -9,7 +9,7 @@ import traceback
 from datetime import datetime
 
 # --- 1. 網頁核心外觀配置 ---
-st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.1 (V06戰術排版復刻版)", page_icon="🇹🇼", layout="wide")
+st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.1", page_icon="🇹🇼", layout="wide")
 st.title("🇹🇼 台股量化投資沙盒 V07.1 (戰術分類與機構級量化系統)")
 st.caption("🚀 **V06 經典戰術分類排版 + V07 機構量化引擎**：按 A~E 戰術分頁選股，頁底保留全標的總表，整合七維矩陣與布林通道。")
 
@@ -48,7 +48,7 @@ tickers_input = st.sidebar.text_area("📡 當前雲端同步清單", default_ti
 temp_raw_list = [t.strip().upper() for t in re.split(r'[\n\r,\s]+', tickers_input) if t.strip()]
 raw_list = list(dict.fromkeys(temp_raw_list))
 
-# 預先註冊 UI 選單狀態變數，防止切換選單跳回分頁 1
+# 預先註冊全分頁狀態，防止切換跳頁
 if raw_list:
     if "tw_debug_tk" not in st.session_state or st.session_state["tw_debug_tk"] not in raw_list:
         st.session_state["tw_debug_tk"] = raw_list[0]
@@ -211,12 +211,14 @@ def calculate_indicators(df):
     df['價量動能流'] = (df['Volume'] * mf_multiplier / 1000).round(2)
     df['CLV'] = (df['Close'] - df['Low']) / high_low_diff
     
+    # 🛠️ 補回 ATR14 計算段落
     high_low = df['High'] - df['Low']
     high_close = (df['High'] - df['Close'].shift(1)).abs()
     low_close = (df['Low'] - df['Close'].shift(1)).abs()
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     df['ATR14'] = tr.rolling(14).mean().fillna(df['Close'] * 0.03)
-    
+
+    # 布林通道 (BB 20, 2)
     std20 = df['Close'].rolling(20).std().fillna(df['Close'] * 0.02)
     df['MA20'] = df['Close'].rolling(20).mean()
     df['BB_Mid'] = df['MA20']
@@ -256,7 +258,7 @@ def calculate_indicators(df):
     df['MACD_Shrink'] = macd_shrink
     return df
 
-# --- 6. V07.1 回測與七維矩陣計算 ---
+# --- 6. V07.1 台股歷史回測引擎 ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
     df_st = clean_and_flatten_df(df_stock.copy())
@@ -464,13 +466,24 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             f"{expectancy*100:+.2f}%", f"{cagr*100:+.1f}%", f"{mdd*100:.1f}%", 
             f"{sharpe:.2f}", f"{avg_mae*100:.1f}%", f"{avg_mfe*100:+.1f}%", matrix_7d_str, matrix_7d_details)
 
+# ⚡ 單個股票處理 Worker
 def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest_days, df_macro_data, strategies):
     try:
-        df_stock = extract_stock_from_chunk(df_stock_raw, ticker)
-        if df_stock.empty or len(df_stock) < 10:
-            return [], {}
+        if df_stock_raw is None or df_stock_raw.empty or len(df_stock_raw) < 10:
+            stock_reports = []
+            for strat in strategies:
+                stock_reports.append({
+                    "台股代號": raw_name, "公司名稱": cloud_dict.get(raw_name, "台灣個股"), "當前股價": "-", "策略手法": strat,
+                    "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)",
+                    "綜合評級": "D級", "大盤 Alpha (RS20)": "0.0%", "年化 CAGR": "0.0%", 
+                    "最大回撤 MDD": "0.0%", "夏普比率 Sharpe": "0.00", "平均浮虧 MAE": "0.0%", 
+                    "平均浮盈 MFE": "0.0%", "建議進場價": "-", "未實現損益": "-", 
+                    "ATR動態防守價": "-", "複利總報酬": "0.0%", 
+                    "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
+                })
+            return stock_reports, {}
 
-        df_stock = clean_and_flatten_df(df_stock)
+        df_stock = clean_and_flatten_df(df_stock_raw)
         df_stock = calculate_indicators(df_stock)
         
         df_temp_clean = df_stock.dropna(subset=['Close'])
@@ -503,7 +516,18 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
             })
         return stock_reports, stock_details
     except Exception:
-        return [], {}
+        stock_reports = []
+        for strat in strategies:
+            stock_reports.append({
+                "台股代號": raw_name, "公司名稱": cloud_dict.get(raw_name, "台灣個股"), "當前股價": "-", "策略手法": strat,
+                "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)",
+                "綜合評級": "D級", "大盤 Alpha (RS20)": "0.0%", "年化 CAGR": "0.0%", 
+                "最大回撤 MDD": "0.0%", "夏普比率 Sharpe": "0.00", "平均浮虧 MAE": "0.0%", 
+                "平均浮盈 MFE": "0.0%", "建議進場價": "-", "未實現損益": "-", 
+                "ATR動態防守價": "-", "複利總報酬": "0.0%", 
+                "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
+            })
+        return stock_reports, {}
 
 # --- 7. Session State 記憶庫 ---
 if "calculated" not in st.session_state:
@@ -567,10 +591,9 @@ if show_debug_log and st.session_state.get("debug_logs"):
 tab_v06_main, tab_7d, tab_debug = st.tabs(["📊 倉位動作與戰術分類", "🛡️ 七維戰術矩陣診斷", "📈 布林通道與 K 線軌跡"])
 
 with tab_v06_main:
-    if st.session_state.calculated:
+    if st.session_state.calculated and not st.session_state.final_df.empty and "策略手法" in st.session_state.final_df.columns:
         st.markdown("### 🎯 **戰術策略分類面板 (獨立操作篩選)**")
         
-        # 5 大戰術手法子頁籤
         strat_tabs = st.tabs([
             "⚡ A: 激進動能型", 
             "🌊 B: 穩健波段型", 
@@ -596,7 +619,6 @@ with tab_v06_main:
                 col_m1.metric("該戰術總掃描標的", f"{len(sub_df)} 檔")
                 col_m2.metric("🟢 當前觸發買訊/持股", f"{len(active_df)} 檔")
                 
-                # 計算該策略平均期望值
                 try:
                     exp_vals = sub_df['期望值 Expectancy'].str.rstrip('%').astype(float)
                     avg_exp = exp_vals.mean()
@@ -643,7 +665,6 @@ with tab_debug:
             data_pack = st.session_state.detail_db[db_key]
             logs_df, buys, sells, v_df = data_pack["logs"], data_pack["buys"], data_pack["sells"], data_pack["v_df"]
             fig = go.Figure()
-            # 布林通道上下軌與帶狀陰影
             if 'BB_Upper' in v_df.columns:
                 fig.add_trace(go.Scatter(x=v_df.index, y=v_df['BB_Upper'], mode='lines', name='布林上軌', line=dict(color='rgba(255,165,0,0.6)', width=1, dash='dash')))
                 fig.add_trace(go.Scatter(x=v_df.index, y=v_df['BB_Lower'], mode='lines', name='布林下軌', fill='tonexty', fillcolor='rgba(255,165,0,0.06)', line=dict(color='rgba(255,165,0,0.6)', width=1, dash='dash')))
