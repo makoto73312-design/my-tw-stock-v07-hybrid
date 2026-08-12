@@ -10,8 +10,8 @@ from datetime import datetime
 
 # --- 1. 網頁核心外觀配置 ---
 st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.1", page_icon="🇹🇼", layout="wide")
-st.title("🇹🇼 台股量化投資沙盒 V07.1 (戰術分類與機構級量化系統)")
-st.caption("🚀 **V06 經典戰術分類排版 + V07 機構量化引擎**：按 A~E 戰術分頁選股，頁底保留全標的總表，整合七維矩陣與布林通道。")
+st.title("🇹🇼 台股量化投資沙盒 V07.1 (上市/上櫃自動識別與機構量化系統)")
+st.caption("🚀 **V06 戰術分類排版 + 上市(.TW)上櫃(.TWO)自動切換 + 機構量化引擎**：整合七維矩陣與布林通道。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -68,7 +68,7 @@ backtest_days = st.sidebar.slider("歷史回測天數設定", min_value=100, max
 enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「FCF 負值」強制攔截", value=True)
 
 st.sidebar.divider()
-show_debug_log = st.sidebar.checkbox("🐛 顯示系統診斷日誌", value=False)
+show_debug_log = st.sidebar.checkbox("🐛 顯示系統診斷日誌", value=True)
 
 def clean_and_flatten_df(df):
     if df is None or df.empty:
@@ -211,14 +211,12 @@ def calculate_indicators(df):
     df['價量動能流'] = (df['Volume'] * mf_multiplier / 1000).round(2)
     df['CLV'] = (df['Close'] - df['Low']) / high_low_diff
     
-    # 🛠️ 補回 ATR14 計算段落
     high_low = df['High'] - df['Low']
     high_close = (df['High'] - df['Close'].shift(1)).abs()
     low_close = (df['Low'] - df['Close'].shift(1)).abs()
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     df['ATR14'] = tr.rolling(14).mean().fillna(df['Close'] * 0.03)
 
-    # 布林通道 (BB 20, 2)
     std20 = df['Close'].rolling(20).std().fillna(df['Close'] * 0.02)
     df['MA20'] = df['Close'].rolling(20).mean()
     df['BB_Mid'] = df['MA20']
@@ -258,7 +256,7 @@ def calculate_indicators(df):
     df['MACD_Shrink'] = macd_shrink
     return df
 
-# --- 6. V07.1 台股歷史回測引擎 ---
+# --- 6. V07.1 回測與七維矩陣計算 ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
     df_st = clean_and_flatten_df(df_stock.copy())
@@ -466,10 +464,22 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             f"{expectancy*100:+.2f}%", f"{cagr*100:+.1f}%", f"{mdd*100:.1f}%", 
             f"{sharpe:.2f}", f"{avg_mae*100:.1f}%", f"{avg_mfe*100:+.1f}%", matrix_7d_str, matrix_7d_details)
 
-# ⚡ 單個股票處理 Worker
+# ⚡ 單個股票處理 Worker (含 .TW -> .TWO 上櫃自動切換與詳細 Log)
 def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest_days, df_macro_data, strategies):
     try:
-        if df_stock_raw is None or df_stock_raw.empty or len(df_stock_raw) < 10:
+        # 1. 嘗試從批量資料提取
+        df_stock = extract_stock_from_chunk(df_stock_raw, ticker)
+        
+        # 2. 🛠️ 上櫃股票 (.TWO) 自動切換備援機制
+        if (df_stock is None or df_stock.empty or len(df_stock) < 10) and raw_name.isdigit():
+            try:
+                two_ticker = f"{raw_name}.TWO"
+                df_two = yf.download(two_ticker, period="2y", progress=False)
+                df_stock = clean_and_flatten_df(df_two)
+            except Exception:
+                pass
+
+        if df_stock is None or df_stock.empty:
             stock_reports = []
             for strat in strategies:
                 stock_reports.append({
@@ -481,9 +491,23 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
                     "ATR動態防守價": "-", "複利總報酬": "0.0%", 
                     "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
                 })
-            return stock_reports, {}
+            return stock_reports, {}, f"❌ [{raw_name}] 上市(.TW)與上櫃(.TWO)均無法獲取 K 線數據"
 
-        df_stock = clean_and_flatten_df(df_stock_raw)
+        if len(df_stock) < 10:
+            stock_reports = []
+            for strat in strategies:
+                stock_reports.append({
+                    "台股代號": raw_name, "公司名稱": cloud_dict.get(raw_name, "台灣個股"), "當前股價": "-", "策略手法": strat,
+                    "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)",
+                    "綜合評級": "D級", "大盤 Alpha (RS20)": "0.0%", "年化 CAGR": "0.0%", 
+                    "最大回撤 MDD": "0.0%", "夏普比率 Sharpe": "0.00", "平均浮虧 MAE": "0.0%", 
+                    "平均浮盈 MFE": "0.0%", "建議進場價": "-", "未實現損益": "-", 
+                    "ATR動態防守價": "-", "複利總報酬": "0.0%", 
+                    "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
+                })
+            return stock_reports, {}, f"⚠️ [{raw_name}] K 線筆數不足 10 筆 (僅 {len(df_stock)} 筆)"
+
+        df_stock = clean_and_flatten_df(df_stock)
         df_stock = calculate_indicators(df_stock)
         
         df_temp_clean = df_stock.dropna(subset=['Close'])
@@ -514,8 +538,9 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
                 "未實現損益": pnl, "ATR動態防守價": sl_price, "複利總報酬": f"{ret * 100:+.2f}%", 
                 "歷史勝率": f"{win * 100:.1f}%", "交易次數": trades, "獲利因子": pf
             })
-        return stock_reports, stock_details
-    except Exception:
+        return stock_reports, stock_details, "SUCCESS"
+    except Exception as e:
+        err_detail = f"💥 [{raw_name}] 運算例外: {type(e).__name__}: {str(e)}\n{traceback.format_exc()}"
         stock_reports = []
         for strat in strategies:
             stock_reports.append({
@@ -527,7 +552,7 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
                 "ATR動態防守價": "-", "複利總報酬": "0.0%", 
                 "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
             })
-        return stock_reports, {}
+        return stock_reports, {}, err_detail
 
 # --- 7. Session State 記憶庫 ---
 if "calculated" not in st.session_state:
@@ -564,14 +589,17 @@ if st.button("🚀 啟動 V07.1 台股全自動多因子掃描引擎", use_conta
             logs.append(f"   ➔ 下載完成! df_chunk Shape: {df_chunk.shape} | 是否為空: {df_chunk.empty}")
         except Exception as e:
             df_chunk = pd.DataFrame()
-            logs.append(f"   ❌ 第 {idx_chunk+1} 批下載爆發 Exception: {str(e)}")
+            logs.append(f"   ❌ 第 {idx_chunk+1} 批下載爆發 Exception: {type(e).__name__}: {str(e)}")
 
         for i, ticker in enumerate(chunk):
             raw_name = raw_c[i]
             df_single = extract_stock_from_chunk(df_chunk, ticker)
-            s_reports, s_details = process_single_stock_tw(
+            s_reports, s_details, err_status = process_single_stock_tw(
                 raw_name, ticker, df_single, cloud_names_dict, backtest_days, df_macro, strategies
             )
+            if err_status != "SUCCESS":
+                logs.append(f"   ⚠️ 個股 [{raw_name}] 異常診斷: {err_status}")
+
             if s_reports:
                 master_report.extend(s_reports)
                 st.session_state.detail_db.update(s_details)
