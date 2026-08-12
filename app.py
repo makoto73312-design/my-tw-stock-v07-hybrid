@@ -10,8 +10,8 @@ from datetime import datetime
 
 # --- 1. 網頁核心外觀配置 ---
 st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.1", page_icon="🇹🇼", layout="wide")
-st.title("🇹🇼 台股量化投資沙盒 V07.1 (上市/上櫃自動識別與機構量化系統)")
-st.caption("🚀 **V06 戰術分類排版 + 上市(.TW)上櫃(.TWO)自動切換 + 機構量化引擎**：整合七維矩陣與布林通道。")
+st.title("🇹🇼 台股量化投資沙盒 V07.1 (智能補零與全代號識別版)")
+st.caption("🚀 **V06 戰術分類排版 + 自動補零與全代號識別 + 機構量化引擎**：整合七維矩陣與布林通道。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -46,7 +46,31 @@ default_tickers, cloud_names_dict = get_tickers_from_sheet(GSHEET_URL)
 tickers_input = st.sidebar.text_area("📡 當前雲端同步清單", default_tickers, height=120)
 
 temp_raw_list = [t.strip().upper() for t in re.split(r'[\n\r,\s]+', tickers_input) if t.strip()]
-raw_list = list(dict.fromkeys(temp_raw_list))
+raw_input_list = list(dict.fromkeys(temp_raw_list))
+
+# 🛠️ 核心靈魂：智能代號洗淨與自動補零引擎
+raw_list = []
+processed_tickers = []
+
+for t in raw_input_list:
+    t_clean = t.strip().upper()
+    # 1. 消除字尾已有的 .TW 或 .TWO，取得基礎代號
+    base_t = t_clean.replace(".TW", "").replace(".TWO", "")
+    
+    # 2. 自動補零 (修復 Google 試算表吃零問題)
+    if base_t.isdigit():
+        if len(base_t) <= 2:
+            base_t = base_t.zfill(4)       # 50 -> 0050
+        elif len(base_t) == 3:
+            base_t = "00" + base_t         # 878 -> 00878, 919 -> 00919
+            
+    raw_list.append(base_t)
+    
+    # 3. 統一加上 .TW 後綴 (含英文字母 ETF 如 00632R)
+    if not (t_clean.endswith(".TW") or t_clean.endswith(".TWO")):
+        processed_tickers.append(f"{base_t}.TW")
+    else:
+        processed_tickers.append(t_clean)
 
 # 預先註冊全分頁狀態，防止切換跳頁
 if raw_list:
@@ -56,13 +80,6 @@ if raw_list:
         st.session_state["tw_7d_tk"] = raw_list[0]
     if "tw_debug_st" not in st.session_state:
         st.session_state["tw_debug_st"] = "A: 激進動能型"
-
-processed_tickers = []
-for t in raw_list:
-    if t.isdigit():
-        processed_tickers.append(f"{t}.TW")
-    else:
-        processed_tickers.append(t)
 
 backtest_days = st.sidebar.slider("歷史回測天數設定", min_value=100, max_value=500, value=300, step=50)
 enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「FCF 負值」強制攔截", value=True)
@@ -156,7 +173,8 @@ df_macro, vix_score, is_tw_bull, market_posture, macro_status = fetch_tw_macro_d
 def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
     TW_NAMES_DICT = {
         "2330": "台積電", "2317": "鴻海", "2454": "聯發科", "2603": "長榮", "3231": "緯創",
-        "2308": "台達電", "2382": "廣達", "2881": "富邦金", "2882": "國泰金", "2303": "聯電"
+        "0050": "元大台灣50", "0056": "元大高股息", "00878": "國泰永續高股息", "00919": "群益台灣精選高息",
+        "00929": "復華台灣科技優息", "00939": "統一台灣高息動能", "00940": "元大台灣價值高息", "00632R": "元大台灣50反1"
     }
     comp_name = cloud_dict.get(raw_id, "")
     if not comp_name or comp_name.lower() in ["nan", "none", ""]:
@@ -189,16 +207,6 @@ def fetch_tw_fundamental_and_news(raw_id, processed_id, cloud_dict):
         if rev_g is not None: f_info["rev_growth"] = f"{rev_g * 100:+.1f}%"
         if (fcf is not None and fcf > 0) and (rev_g is not None and rev_g > 0.10):
             f_info["quality_tag"] = "🔥 財報雙強"
-            
-        calendar = tk.calendar
-        if calendar is not None and "Earnings Date" in calendar:
-            e_dates = calendar["Earnings Date"]
-            if len(e_dates) > 0:
-                next_e = pd.to_datetime(e_dates[0])
-                today = pd.to_datetime(datetime.now().date())
-                days_diff = (next_e - today).days
-                if 0 <= days_diff <= 3:
-                    f_info["near_earnings"] = True
     except Exception:
         pass
     return f_info
@@ -464,14 +472,14 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             f"{expectancy*100:+.2f}%", f"{cagr*100:+.1f}%", f"{mdd*100:.1f}%", 
             f"{sharpe:.2f}", f"{avg_mae*100:.1f}%", f"{avg_mfe*100:+.1f}%", matrix_7d_str, matrix_7d_details)
 
-# ⚡ 單個股票處理 Worker (含 .TW -> .TWO 上櫃自動切換與詳細 Log)
+# ⚡ 單個股票處理 Worker (含上市 .TW 與上櫃 .TWO 自動切換與完整 Log)
 def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest_days, df_macro_data, strategies):
     try:
-        # 1. 嘗試從批量資料提取
+        # 1. 嘗試從批量資料提取 (.TW)
         df_stock = extract_stock_from_chunk(df_stock_raw, ticker)
         
         # 2. 🛠️ 上櫃股票 (.TWO) 自動切換備援機制
-        if (df_stock is None or df_stock.empty or len(df_stock) < 10) and raw_name.isdigit():
+        if df_stock is None or df_stock.empty or len(df_stock) < 10:
             try:
                 two_ticker = f"{raw_name}.TWO"
                 df_two = yf.download(two_ticker, period="2y", progress=False)
