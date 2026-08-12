@@ -10,8 +10,8 @@ from datetime import datetime
 
 # --- 1. 網頁核心外觀配置 ---
 st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.1", page_icon="🇹🇼", layout="wide")
-st.title("🇹🇼 台股量化投資沙盒 V07.1 (智能補零與全代號識別版)")
-st.caption("🚀 **V06 戰術分類排版 + 自動補零與全代號識別 + 機構量化引擎**：整合七維矩陣與布林通道。")
+st.title("🇹🇼 台股量化投資沙盒 V07.1 (倉位分類與防守賣出修復版)")
+st.caption("🚀 已實裝 **V06 倉位狀態分類排版 + V07 機構量化引擎**：按新進場/續抱/防守賣出/空手分類，頁底保留全標的總表。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -48,31 +48,21 @@ tickers_input = st.sidebar.text_area("📡 當前雲端同步清單", default_ti
 temp_raw_list = [t.strip().upper() for t in re.split(r'[\n\r,\s]+', tickers_input) if t.strip()]
 raw_input_list = list(dict.fromkeys(temp_raw_list))
 
-# 🛠️ 核心靈魂：智能代號洗淨與自動補零引擎
 raw_list = []
 processed_tickers = []
 
 for t in raw_input_list:
     t_clean = t.strip().upper()
-    # 1. 消除字尾已有的 .TW 或 .TWO，取得基礎代號
     base_t = t_clean.replace(".TW", "").replace(".TWO", "")
-    
-    # 2. 自動補零 (修復 Google 試算表吃零問題)
     if base_t.isdigit():
-        if len(base_t) <= 2:
-            base_t = base_t.zfill(4)       # 50 -> 0050
-        elif len(base_t) == 3:
-            base_t = "00" + base_t         # 878 -> 00878, 919 -> 00919
-            
+        if len(base_t) <= 2: base_t = base_t.zfill(4)
+        elif len(base_t) == 3: base_t = "00" + base_t
     raw_list.append(base_t)
-    
-    # 3. 統一加上 .TW 後綴 (含英文字母 ETF 如 00632R)
     if not (t_clean.endswith(".TW") or t_clean.endswith(".TWO")):
         processed_tickers.append(f"{base_t}.TW")
     else:
         processed_tickers.append(t_clean)
 
-# 預先註冊全分頁狀態，防止切換跳頁
 if raw_list:
     if "tw_debug_tk" not in st.session_state or st.session_state["tw_debug_tk"] not in raw_list:
         st.session_state["tw_debug_tk"] = raw_list[0]
@@ -85,7 +75,7 @@ backtest_days = st.sidebar.slider("歷史回測天數設定", min_value=100, max
 enable_fcf_filter = st.sidebar.checkbox("🛡️ 啟用「FCF 負值」強制攔截", value=True)
 
 st.sidebar.divider()
-show_debug_log = st.sidebar.checkbox("🐛 顯示系統診斷日誌", value=True)
+show_debug_log = st.sidebar.checkbox("🐛 顯示系統診斷日誌", value=False)
 
 def clean_and_flatten_df(df):
     if df is None or df.empty:
@@ -264,7 +254,7 @@ def calculate_indicators(df):
     df['MACD_Shrink'] = macd_shrink
     return df
 
-# --- 6. V07.1 回測與七維矩陣計算 ---
+# --- 6. V07.1 回測與七維矩陣計算 (包含防守賣出狀態精準識別) ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
     df_st = clean_and_flatten_df(df_stock.copy())
@@ -305,6 +295,7 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     rs_vals = valid_df['RS_20'].values
 
     pending_buy_signal = False
+    last_exit_was_today = False
 
     for i in range(1, len(valid_df)):
         date_str = dates[i].strftime('%Y-%m-%d')
@@ -360,6 +351,9 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
                 else: loss_returns.append(abs(trade_return))
 
                 has_position = False
+                if i == len(valid_df) - 1:
+                    last_exit_was_today = True
+
                 trade_logs.append({"交易日期": date_str, "動作狀態": "🔴 賣出出場 (SELL)", "執行價格": f"NT${exit_price:.2f}", "單筆報酬": f"{trade_return*100:+.2f}%"})
                 plot_sells.append((dates[i], exit_price))
 
@@ -448,19 +442,31 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     else: grade = "D級 (劣等)"
 
     current_close = closes[-1]
+    
+    # 🛠️ 核心修復：精準區分「新進場」、「獲利續抱」、「觸發防守賣出」與「空手觀望」
     if has_position:
         current_status = "📦 獲利續抱中 (HOLD)"
         unrealized_pnl = (current_close - entry_price_with_cost) / entry_price_with_cost
         pnl_str = f"{unrealized_pnl*100:+.2f}%"
         entry_price_str = f"NT${entry_price:.2f}"
         sl_price_str = f"NT${current_stop_price:.2f}"
+    elif pending_buy_signal:
+        current_status = "🟢 買入訊號/新進場 (BUY)"
+        entry_price_str = f"NT${current_close:.2f}"
+        sl_price_str = f"NT${current_close - (atr_multiplier * atr_vals[-1]):.2f}"
+        pnl_str = "0.00%"
+    elif last_exit_was_today:
+        current_status = "🔴 觸發防守賣出 (SELL)"
+        entry_price_str = "-"
+        sl_price_str = "-"
+        pnl_str = "-"
     else:
         current_status = "💵 空手觀望 (CASH)"
         entry_price_str = "-"
         sl_price_str = "-"
         pnl_str = "-"
 
-    if enable_fcf_filter and fund_info["fcf_status"] == "NEGATIVE" and "HOLD" in current_status:
+    if enable_fcf_filter and fund_info["fcf_status"] == "NEGATIVE" and ("HOLD" in current_status or "BUY" in current_status):
         current_status = "⚠️ 現金流赤字/風控阻擋 (CASH)"
 
     latest_rs = rs_vals[-1] * 100 if len(rs_vals) > 0 else 0.0
@@ -472,13 +478,11 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             f"{expectancy*100:+.2f}%", f"{cagr*100:+.1f}%", f"{mdd*100:.1f}%", 
             f"{sharpe:.2f}", f"{avg_mae*100:.1f}%", f"{avg_mfe*100:+.1f}%", matrix_7d_str, matrix_7d_details)
 
-# ⚡ 單個股票處理 Worker (含上市 .TW 與上櫃 .TWO 自動切換與完整 Log)
+# ⚡ 單個股票處理 Worker
 def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest_days, df_macro_data, strategies):
     try:
-        # 1. 嘗試從批量資料提取 (.TW)
         df_stock = extract_stock_from_chunk(df_stock_raw, ticker)
         
-        # 2. 🛠️ 上櫃股票 (.TWO) 自動切換備援機制
         if df_stock is None or df_stock.empty or len(df_stock) < 10:
             try:
                 two_ticker = f"{raw_name}.TWO"
@@ -487,7 +491,7 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
             except Exception:
                 pass
 
-        if df_stock is None or df_stock.empty:
+        if df_stock is None or df_stock.empty or len(df_stock) < 10:
             stock_reports = []
             for strat in strategies:
                 stock_reports.append({
@@ -499,21 +503,7 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
                     "ATR動態防守價": "-", "複利總報酬": "0.0%", 
                     "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
                 })
-            return stock_reports, {}, f"❌ [{raw_name}] 上市(.TW)與上櫃(.TWO)均無法獲取 K 線數據"
-
-        if len(df_stock) < 10:
-            stock_reports = []
-            for strat in strategies:
-                stock_reports.append({
-                    "台股代號": raw_name, "公司名稱": cloud_dict.get(raw_name, "台灣個股"), "當前股價": "-", "策略手法": strat,
-                    "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)",
-                    "綜合評級": "D級", "大盤 Alpha (RS20)": "0.0%", "年化 CAGR": "0.0%", 
-                    "最大回撤 MDD": "0.0%", "夏普比率 Sharpe": "0.00", "平均浮虧 MAE": "0.0%", 
-                    "平均浮盈 MFE": "0.0%", "建議進場價": "-", "未實現損益": "-", 
-                    "ATR動態防守價": "-", "複利總報酬": "0.0%", 
-                    "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
-                })
-            return stock_reports, {}, f"⚠️ [{raw_name}] K 線筆數不足 10 筆 (僅 {len(df_stock)} 筆)"
+            return stock_reports, {}, f"❌ [{raw_name}] 無法獲取 K 線數據"
 
         df_stock = clean_and_flatten_df(df_stock)
         df_stock = calculate_indicators(df_stock)
@@ -623,47 +613,68 @@ if show_debug_log and st.session_state.get("debug_logs"):
     with st.sidebar.expander("🐛 系統診斷日誌", expanded=True):
         st.code("\n".join(st.session_state.debug_logs), language="text")
 
-# --- 9. 🚀 網頁三大主分頁系統 (復刻 V06 戰術分類 + 頁底總表) ---
-tab_v06_main, tab_7d, tab_debug = st.tabs(["📊 倉位動作與戰術分類", "🛡️ 七維戰術矩陣診斷", "📈 布林通道與 K 線軌跡"])
+# --- 9. 🚀 復刻 V06 倉位狀態分類 + 頁底總表排版 ---
+tab_v06_main, tab_7d, tab_debug = st.tabs(["📊 倉位動作與狀態分類", "🛡️ 七維戰術矩陣診斷", "📈 布林通道與 K 線軌跡"])
 
 with tab_v06_main:
-    if st.session_state.calculated and not st.session_state.final_df.empty and "策略手法" in st.session_state.final_df.columns:
-        st.markdown("### 🎯 **戰術策略分類面板 (獨立操作篩選)**")
+    if st.session_state.calculated and not st.session_state.final_df.empty and "倉位狀態" in st.session_state.final_df.columns:
+        st.markdown("### 🎯 **倉位狀態分類面板 (復刻 V06 精準選股觀看)**")
         
-        strat_tabs = st.tabs([
-            "⚡ A: 激進動能型", 
-            "🌊 B: 穩健波段型", 
-            "🚀 C: 槓桿強勢型", 
-            "🎯 D: 均值回歸抄底型", 
-            "🌊 E: 價量動能流跟隨型"
+        # 🛠️ 1.b 復刻 V06 以「倉位狀態」作為子頁籤分類
+        status_tabs = st.tabs([
+            "🟢 新進場 / 買入訊號 (BUY)", 
+            "📦 獲利續抱中 (HOLD)", 
+            "🔴 觸發防守賣出 (SELL)", 
+            "💵 空手觀望 / 風控阻擋"
         ])
 
-        strat_mapping = [
-            ("⚡ A: 激進動能型", "A: 激進動能型"),
-            ("🌊 B: 穩健波段型", "B: 穩健波段型"),
-            ("🚀 C: 槓桿強勢型", "C: 槓桿強勢型"),
-            ("🎯 D: 均值回歸抄底型", "D: 均值回歸抄底型"),
-            ("🌊 E: 價量動能流跟隨型", "E: 價量動能流跟隨型")
-        ]
+        df_all = st.session_state.final_df
 
-        for idx, (label, strat_full_name) in enumerate(strat_mapping):
-            with strat_tabs[idx]:
-                sub_df = st.session_state.final_df[st.session_state.final_df['策略手法'] == strat_full_name].copy()
-                active_df = sub_df[sub_df['倉位狀態'].str.contains("BUY|HOLD|買入|續抱", na=False)]
+        # 分類 1: 🟢 新進場
+        with status_tabs[0]:
+            df_buy = df_all[df_all['倉位狀態'].str.contains("BUY|買入|新進場", na=False)].copy()
+            col_b1, col_b2 = st.columns(2)
+            col_b1.metric("🟢 當前新進場標的總數", f"{len(df_buy)} 筆")
+            try:
+                avg_e = df_buy['期望值 Expectancy'].str.rstrip('%').astype(float).mean()
+                col_b2.metric("平均期望值", f"{avg_e:+.2f}%")
+            except Exception: col_b2.metric("平均期望值", "-")
+            st.dataframe(df_buy, use_container_width=True, hide_index=True)
 
-                col_m1, col_m2, col_m3 = st.columns(3)
-                col_m1.metric("該戰術總掃描標的", f"{len(sub_df)} 檔")
-                col_m2.metric("🟢 當前觸發買訊/持股", f"{len(active_df)} 檔")
-                
-                try:
-                    exp_vals = sub_df['期望值 Expectancy'].str.rstrip('%').astype(float)
-                    avg_exp = exp_vals.mean()
-                    col_m3.metric("該戰術平均期望值", f"{avg_exp:+.2f}%")
-                except Exception:
-                    col_m3.metric("該戰術平均期望值", "-")
+        # 分類 2: 📦 獲利續抱
+        with status_tabs[1]:
+            df_hold = df_all[df_all['倉位狀態'].str.contains("HOLD|續抱", na=False)].copy()
+            col_h1, col_h2 = st.columns(2)
+            col_h1.metric("📦 當前獲利續抱標的總數", f"{len(df_hold)} 筆")
+            try:
+                avg_e = df_hold['期望值 Expectancy'].str.rstrip('%').astype(float).mean()
+                col_h2.metric("平均期望值", f"{avg_e:+.2f}%")
+            except Exception: col_h2.metric("平均期望值", "-")
+            st.dataframe(df_hold, use_container_width=True, hide_index=True)
 
-                st.dataframe(sub_df, use_container_width=True, hide_index=True)
+        # 分類 3: 🔴 觸發防守賣出
+        with status_tabs[2]:
+            df_sell = df_all[df_all['倉位狀態'].str.contains("SELL|賣出|防守", na=False)].copy()
+            col_s1, col_s2 = st.columns(2)
+            col_s1.metric("🔴 當前防守離場標的總數", f"{len(df_sell)} 筆")
+            try:
+                avg_e = df_sell['期望值 Expectancy'].str.rstrip('%').astype(float).mean()
+                col_s2.metric("平均期望值", f"{avg_e:+.2f}%")
+            except Exception: col_s2.metric("平均期望值", "-")
+            st.dataframe(df_sell, use_container_width=True, hide_index=True)
 
+        # 分類 4: 💵 空手觀望 / 風控阻擋
+        with status_tabs[3]:
+            df_cash = df_all[df_all['倉位狀態'].str.contains("CASH|觀望|赤字|風控", na=False)].copy()
+            col_c1, col_c2 = st.columns(2)
+            col_c1.metric("💵 當前觀望標的總數", f"{len(df_cash)} 筆")
+            try:
+                avg_e = df_cash['期望值 Expectancy'].str.rstrip('%').astype(float).mean()
+                col_c2.metric("平均期望值", f"{avg_e:+.2f}%")
+            except Exception: col_c2.metric("平均期望值", "-")
+            st.dataframe(df_cash, use_container_width=True, hide_index=True)
+
+        # 🛠️ 1.c 頁面最下方保留全標的總表
         st.divider()
         st.markdown("### 📋 **全標的綜合總表 (Master Table)**")
         st.dataframe(st.session_state.final_df, use_container_width=True, hide_index=True)
