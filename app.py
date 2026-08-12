@@ -10,8 +10,8 @@ from datetime import datetime
 
 # --- 1. 網頁核心外觀配置 ---
 st.set_page_config(page_title="🇹🇼 台股量化沙盒 V07.1", page_icon="🇹🇼", layout="wide")
-st.title("🇹🇼 台股量化投資沙盒 V07.1 (倉位分類與防守賣出修復版)")
-st.caption("🚀 已實裝 **V06 倉位狀態分類排版 + V07 機構量化引擎**：按新進場/續抱/防守賣出/空手分類，頁底保留全標的總表。")
+st.title("🇹🇼 台股量化投資沙盒 V07.1 (七維戰術矩陣與布林專家分類版)")
+st.caption("🚀 已實裝 **七維戰術矩陣全標的一覽 + 布林通道專家分類 + 指令說明書**，頁底保留全標的總表。")
 
 # --- 2. 側邊欄控制台 ---
 st.sidebar.header("⚙️ 全自動大掃描設定")
@@ -254,7 +254,7 @@ def calculate_indicators(df):
     df['MACD_Shrink'] = macd_shrink
     return df
 
-# --- 6. V07.1 回測與七維矩陣計算 (包含防守賣出狀態精準識別) ---
+# --- 6. V07.1 回測、七維矩陣與布林專家分類 ---
 def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_info, 
                             fee_rate=0.001425, tax_rate=0.003, slippage=0.001):
     df_st = clean_and_flatten_df(df_stock.copy())
@@ -263,7 +263,7 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     valid_df = df_st.join(df_macro_input[['VIX', 'Market_Bull', 'TW_Close']], how='left').ffill().bfill().dropna().tail(days + 1).copy()
     if len(valid_df) < 10:
         return ("⚠️ 數據不足", 0.0, 0.0, 0, "0.00", "D級", "🛑 數據不足", "-", "-", "-", 
-                [], [], [], valid_df, 0.0, 0.0, "0.0%", "0.0%", "0.0%", "0.0%", "0.00", "0.0%", "0.0%", "0/7 (無)", [])
+                [], [], [], valid_df, 0.0, 0.0, "0.0%", "0.0%", "0.0%", "0.0%", "0.00", "0.0%", "0.0%", "0/7 (無)", [], "常態通道內", 0)
 
     valid_df['Stock_Ret20'] = valid_df['Close'].pct_change(20)
     valid_df['Macro_Ret20'] = valid_df['TW_Close'].pct_change(20)
@@ -290,7 +290,7 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     vol_vals, vol_m20_vals = valid_df['Volume'].values, valid_df['Vol_MA20'].values
     m_shrink_vals, m_hist_vals = valid_df['MACD_Shrink'].values, valid_df['MACD_Hist'].values
     clv_vals, atr_vals = valid_df['CLV'].values, valid_df['ATR14'].values
-    bb_upper_vals, bb_sqz_vals = valid_df['BB_Upper'].values, valid_df['BB_Squeeze'].values
+    bb_mid_vals, bb_upper_vals, bb_lower_vals, bb_sqz_vals = valid_df['BB_Mid'].values, valid_df['BB_Upper'].values, valid_df['BB_Lower'].values, valid_df['BB_Squeeze'].values
     pv_flow_vals, q80_vals = valid_df['價量動能流'].values, valid_df['動能流_Q80'].values
     rs_vals = valid_df['RS_20'].values
 
@@ -382,6 +382,7 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             elif "E:" in strategy_name:
                 if pv_flow_p > q80_p and pv_flow_p > 0 and c_p > m50_p and m50_p >= m50_y and rs_p > 0: pending_buy_signal = True
 
+    # 七維矩陣與布林專家分類
     latest_idx = -1
     d1_bull = bool(m_bulls[latest_idx])
     d2_vix = bool(vixs[latest_idx] < 22.0)
@@ -404,6 +405,22 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     score_7d = sum([d1_bull, d2_vix, d3_rsi, d4_vol, d5_macd, d6_fcf, d7_rs])
     tag_7d = "極強" if score_7d >= 6 else ("強勢" if score_7d >= 4 else ("中性" if score_7d >= 3 else "偏弱"))
     matrix_7d_str = f"{score_7d}/7 ({tag_7d})"
+
+    # 布林專家狀態判斷 (3.b 財經專家分類)
+    last_c, last_l = closes[latest_idx], lows[latest_idx]
+    last_mid, last_up, last_low = bb_mid_vals[latest_idx], bb_upper_vals[latest_idx], bb_lower_vals[latest_idx]
+    last_sqz = bb_sqz_vals[latest_idx]
+
+    if last_sqz:
+        bb_status_str = "🔥 帶狀極致壓縮 (準備發動)"
+    elif last_c >= last_up:
+        bb_status_str = "🚀 突破布林上軌 (強勢多頭)"
+    elif last_l <= last_low:
+        bb_status_str = "💎 觸及布林下軌 (超賣回歸)"
+    elif abs(last_c - last_mid) / last_mid <= 0.015:
+        bb_status_str = "🛡️ 貼近 20MA 中軌 (回檔支撐)"
+    else:
+        bb_status_str = "⚖️ 常態通道內整理"
 
     total_trades = len(all_returns)
     win_trades = len(win_returns)
@@ -442,8 +459,6 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
     else: grade = "D級 (劣等)"
 
     current_close = closes[-1]
-    
-    # 🛠️ 核心修復：精準區分「新進場」、「獲利續抱」、「觸發防守賣出」與「空手觀望」
     if has_position:
         current_status = "📦 獲利續抱中 (HOLD)"
         unrealized_pnl = (current_close - entry_price_with_cost) / entry_price_with_cost
@@ -476,32 +491,31 @@ def run_backtest_engine_v07(df_stock, df_macro_input, strategy_name, days, fund_
             current_status, entry_price_str, sl_price_str, pnl_str, trade_logs, 
             plot_buys, plot_sells, valid_df, entry_price, current_stop_price, rs_tag,
             f"{expectancy*100:+.2f}%", f"{cagr*100:+.1f}%", f"{mdd*100:.1f}%", 
-            f"{sharpe:.2f}", f"{avg_mae*100:.1f}%", f"{avg_mfe*100:+.1f}%", matrix_7d_str, matrix_7d_details)
+            f"{sharpe:.2f}", f"{avg_mae*100:.1f}%", f"{avg_mfe*100:+.1f}%", 
+            matrix_7d_str, matrix_7d_details, bb_status_str, score_7d)
 
 # ⚡ 單個股票處理 Worker
 def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest_days, df_macro_data, strategies):
     try:
         df_stock = extract_stock_from_chunk(df_stock_raw, ticker)
-        
         if df_stock is None or df_stock.empty or len(df_stock) < 10:
             try:
                 two_ticker = f"{raw_name}.TWO"
                 df_two = yf.download(two_ticker, period="2y", progress=False)
                 df_stock = clean_and_flatten_df(df_two)
-            except Exception:
-                pass
+            except Exception: pass
 
         if df_stock is None or df_stock.empty or len(df_stock) < 10:
             stock_reports = []
             for strat in strategies:
                 stock_reports.append({
                     "台股代號": raw_name, "公司名稱": cloud_dict.get(raw_name, "台灣個股"), "當前股價": "-", "策略手法": strat,
-                    "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)",
+                    "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)", "布林通道位階": "數據不足",
                     "綜合評級": "D級", "大盤 Alpha (RS20)": "0.0%", "年化 CAGR": "0.0%", 
                     "最大回撤 MDD": "0.0%", "夏普比率 Sharpe": "0.00", "平均浮虧 MAE": "0.0%", 
                     "平均浮盈 MFE": "0.0%", "建議進場價": "-", "未實現損益": "-", 
                     "ATR動態防守價": "-", "複利總報酬": "0.0%", 
-                    "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
+                    "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00", "7D得分": 0
                 })
             return stock_reports, {}, f"❌ [{raw_name}] 無法獲取 K 線數據"
 
@@ -518,7 +532,8 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
         for strat in strategies:
             (radar, ret, win, trades, pf, grade, cur_status, entry_price_val, 
              sl_price, pnl, t_logs, p_buys, p_sells, v_df, raw_entry, raw_sl, 
-             rs_tag, expectancy_str, cagr_str, mdd_str, sharpe_str, mae_str, mfe_str, matrix_7d_str, matrix_7d_details) = run_backtest_engine_v07(
+             rs_tag, expectancy_str, cagr_str, mdd_str, sharpe_str, mae_str, mfe_str, 
+             matrix_7d_str, matrix_7d_details, bb_status_str, score_7d_num) = run_backtest_engine_v07(
                 df_stock, df_macro_data, strat, backtest_days, fund_info
             )
             
@@ -530,11 +545,11 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
             stock_reports.append({
                 "台股代號": raw_name, "公司名稱": fund_info["comp_name"], "當前股價": f"NT${current_close:.2f}", 
                 "策略手法": strat, "倉位狀態": cur_status, "期望值 Expectancy": expectancy_str,
-                "七維戰術矩陣": matrix_7d_str, "綜合評級": grade, "大盤 Alpha (RS20)": rs_tag, 
+                "七維戰術矩陣": matrix_7d_str, "布林通道位階": bb_status_str, "綜合評級": grade, "大盤 Alpha (RS20)": rs_tag, 
                 "年化 CAGR": cagr_str, "最大回撤 MDD": mdd_str, "夏普比率 Sharpe": sharpe_str, 
                 "平均浮虧 MAE": mae_str, "平均浮盈 MFE": mfe_str, "建議進場價": entry_price_val, 
                 "未實現損益": pnl, "ATR動態防守價": sl_price, "複利總報酬": f"{ret * 100:+.2f}%", 
-                "歷史勝率": f"{win * 100:.1f}%", "交易次數": trades, "獲利因子": pf
+                "歷史勝率": f"{win * 100:.1f}%", "交易次數": trades, "獲利因子": pf, "7D得分": score_7d_num
             })
         return stock_reports, stock_details, "SUCCESS"
     except Exception as e:
@@ -543,12 +558,12 @@ def process_single_stock_tw(raw_name, ticker, df_stock_raw, cloud_dict, backtest
         for strat in strategies:
             stock_reports.append({
                 "台股代號": raw_name, "公司名稱": cloud_dict.get(raw_name, "台灣個股"), "當前股價": "-", "策略手法": strat,
-                "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)",
+                "倉位狀態": "🛑 數據不足", "期望值 Expectancy": "0.0%", "七維戰術矩陣": "0/7 (無)", "布林通道位階": "數據不足",
                 "綜合評級": "D級", "大盤 Alpha (RS20)": "0.0%", "年化 CAGR": "0.0%", 
                 "最大回撤 MDD": "0.0%", "夏普比率 Sharpe": "0.00", "平均浮虧 MAE": "0.0%", 
                 "平均浮盈 MFE": "0.0%", "建議進場價": "-", "未實現損益": "-", 
                 "ATR動態防守價": "-", "複利總報酬": "0.0%", 
-                "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00"
+                "歷史勝率": "0.0%", "交易次數": 0, "獲利因子": "0.00", "7D得分": 0
             })
         return stock_reports, {}, err_detail
 
@@ -613,14 +628,13 @@ if show_debug_log and st.session_state.get("debug_logs"):
     with st.sidebar.expander("🐛 系統診斷日誌", expanded=True):
         st.code("\n".join(st.session_state.debug_logs), language="text")
 
-# --- 9. 🚀 復刻 V06 倉位狀態分類 + 頁底總表排版 ---
-tab_v06_main, tab_7d, tab_debug = st.tabs(["📊 倉位動作與狀態分類", "🛡️ 七維戰術矩陣診斷", "📈 布林通道與 K 線軌跡"])
+# --- 9. 🚀 網頁三大主分頁系統 (復刻 V06 排版 + 步驟二七維&布林專家分類) ---
+tab_v06_main, tab_7d_bb, tab_debug = st.tabs(["📊 倉位動作與狀態分類", "🛡️ 七維矩陣與布林專家診斷", "📈 布林通道與 K 線軌跡"])
 
 with tab_v06_main:
     if st.session_state.calculated and not st.session_state.final_df.empty and "倉位狀態" in st.session_state.final_df.columns:
         st.markdown("### 🎯 **倉位狀態分類面板 (復刻 V06 精準選股觀看)**")
         
-        # 🛠️ 1.b 復刻 V06 以「倉位狀態」作為子頁籤分類
         status_tabs = st.tabs([
             "🟢 新進場 / 買入訊號 (BUY)", 
             "📦 獲利續抱中 (HOLD)", 
@@ -663,7 +677,7 @@ with tab_v06_main:
             except Exception: col_s2.metric("平均期望值", "-")
             st.dataframe(df_sell, use_container_width=True, hide_index=True)
 
-        # 分類 4: 💵 空手觀望 / 風控阻擋
+        # 分類 4: 💵 空手觀望
         with status_tabs[3]:
             df_cash = df_all[df_all['倉位狀態'].str.contains("CASH|觀望|赤字|風控", na=False)].copy()
             col_c1, col_c2 = st.columns(2)
@@ -674,31 +688,103 @@ with tab_v06_main:
             except Exception: col_c2.metric("平均期望值", "-")
             st.dataframe(df_cash, use_container_width=True, hide_index=True)
 
-        # 🛠️ 1.c 頁面最下方保留全標的總表
         st.divider()
         st.markdown("### 📋 **全標的綜合總表 (Master Table)**")
         st.dataframe(st.session_state.final_df, use_container_width=True, hide_index=True)
     else:
         st.info("💡 請按下上方「🚀 啟動 V07.1 台股全自動多因子掃描引擎」按鈕開始運算。")
 
-with tab_7d:
-    if st.session_state.calculated:
+with tab_7d_bb:
+    if st.session_state.calculated and not st.session_state.final_df.empty:
+        df_all = st.session_state.final_df.copy()
+
+        # ---------------- 2.a 七維戰術矩陣全標的一覽與分類 ----------------
+        st.markdown("## 🛡️ **一、 七維量化戰術矩陣 (全標的評分與分類一覽)**")
+        
+        # 2.c 七維代表涵義說明書
+        with st.expander("📖 **點此展開「七維量化戰術矩陣」代表涵義說明書**", expanded=False):
+            st.markdown("""
+            * **1. 大盤位階 (200MA)**：評估整體大環境多空姿態，指數在 200MA 年線之上才開啟主要作多倉位。
+            * **2. VIX 恐慌位階**：VIX < 22 代表避險情緒平溫，市場流動性充足，策略勝率最高。
+            * **3. RSI 區間動能**：14日 RSI 介於 45~75 為多頭健康主升段；<35 為超賣抄底區；>75 注意過熱。
+            * **4. 攻擊量能發動**：當日成交量大於 20 日均量，確認有主力實質資金進場推升。
+            * **5. MACD 柱狀動能**：MACD 柱狀體翻紅或綠柱連續收斂，代表短期轉折與波段發動。
+            * **6. 自由現金流 FCF**：近四季 FCF >= 0 確保企業營運不踩雷，濾除現金流赤字股票。
+            * **7. 相對強弱 RS20**：近 20 日個股漲幅超越大盤（Alpha > 0），確保挑選出市場最強領頭羊。
+            """)
+
+        m_tabs = st.tabs([
+            "🔥 高分極強區 (5~7分)", 
+            "⚖️ 常態整理區 (3~4分)", 
+            "⚠️ 偏弱觀望區 (0~2分)"
+        ])
+
+        with m_tabs[0]:
+            df_m_high = df_all[df_all['7D得分'] >= 5]
+            st.metric("🔥 高分極強標的數", f"{len(df_m_high)} 筆")
+            st.dataframe(df_m_high[['台股代號', '公司名稱', '當前股價', '策略手法', '七維戰術矩陣', '倉位狀態', '期望值 Expectancy', '綜合評級']], use_container_width=True, hide_index=True)
+
+        with m_tabs[1]:
+            df_m_mid = df_all[(df_all['7D得分'] >= 3) & (df_all['7D得分'] < 5)]
+            st.metric("⚖️ 常態整理標的數", f"{len(df_m_mid)} 筆")
+            st.dataframe(df_m_mid[['台股代號', '公司名稱', '當前股價', '策略手法', '七維戰術矩陣', '倉位狀態', '期望值 Expectancy', '綜合評級']], use_container_width=True, hide_index=True)
+
+        with m_tabs[2]:
+            df_m_low = df_all[df_all['7D得分'] < 3]
+            st.metric("⚠️ 偏弱觀望標的數", f"{len(df_m_low)} 筆")
+            st.dataframe(df_m_low[['台股代號', '公司名稱', '當前股價', '策略手法', '七維戰術矩陣', '倉位狀態', '期望值 Expectancy', '綜合評級']], use_container_width=True, hide_index=True)
+
+        # 2.b 個股獨立檢核查詢
+        st.markdown("#### 🔍 **單股七維戰術明細快速對照**")
         col_tk_7d, col_st_7d = st.columns(2)
-        with col_tk_7d:
-            debug_ticker_7d = st.selectbox("🎯 選擇台股標的 (七維矩陣)", raw_list, key="tw_7d_tk")
-        with col_st_7d:
-            debug_strat_7d = st.selectbox("🔮 選擇戰術手法", ["A: 激進動能型", "B: 穩健波段型", "C: 槓桿強勢型", "D: 均值回歸抄底型", "E: 價量動能流跟隨型"], key="tw_7d_st")
+        with col_tk_7d: debug_ticker_7d = st.selectbox("🎯 選擇檢視台股代號", raw_list, key="tw_7d_tk")
+        with col_st_7d: debug_strat_7d = st.selectbox("🔮 選擇戰術手法", ["A: 激進動能型", "B: 穩健波段型", "C: 槓桿強勢型", "D: 均值回歸抄底型", "E: 價量動能流跟隨型"], key="tw_7d_st")
         
         db_key_7d = (debug_ticker_7d, debug_strat_7d)
         if db_key_7d in st.session_state.detail_db:
             m_data = st.session_state.detail_db[db_key_7d]
             m_details = m_data.get("matrix_7d_details", [])
             m_str = m_data.get("matrix_7d_str", "0/7")
-            
-            st.markdown(f"### 🛡️ **台股 {debug_ticker_7d} ({debug_strat_7d}) - 七維戰術綜合評分：`{m_str}`**")
-            if m_details:
-                df_7d_show = pd.DataFrame(m_details)
-                st.dataframe(df_7d_show, use_container_width=True, hide_index=True)
+            st.info(f"台股 {debug_ticker_7d} ({debug_strat_7d}) - 七維戰術得分：{m_str}")
+            if m_details: st.dataframe(pd.DataFrame(m_details), use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # ---------------- 3. 布林通道專家診斷與買賣指令 ----------------
+        st.markdown("## 📈 **二、 布林通道 (Bollinger Bands 20,2) 專家診斷與分類**")
+        
+        # 3.c 布林通道買賣指令說明書
+        with st.expander("📖 **點此展開「布林通道 (Bollinger Bands)」買賣指令說明書**", expanded=False):
+            st.markdown("""
+            * **🔥 帶狀極致壓縮 (BB Squeeze)**：通道寬度縮至近 100 日 25% 低位，代表多空能量沉澱至極致，即將爆發大行情。**指令：密切盯盤，準備順勢追擊**。
+            * **🚀 突破布林上軌 (Upper Breakout)**：收盤價強勢突破 20MA+2STD 上軌，主力帶量強攻。**指令：動能型買入進場，沿上軌持股續抱**。
+            * **🛡️ 貼近 20MA 中軌 (Mid Support)**：多頭趨勢中股價拉回測試 20MA 中軌未跌破。**指令：波段拉回優質加碼點**。
+            * **💎 觸及布林下軌 (Lower Bounce)**：股價重摔觸及 20MA-2STD 下軌，超賣落底。**指令：配合紅 K 止跌，均值回歸抄底**。
+            * **離場防守機制**：跌破 20MA 中軌或帶狀開始收斂時，觸發防守停損或獲利入袋。
+            """)
+
+        bb_tabs = st.tabs([
+            "🔥 帶狀極致壓縮", 
+            "🚀 突破布林上軌", 
+            "🛡️ 貼近 20MA 中軌", 
+            "💎 觸及布林下軌", 
+            "⚖️ 常態通道整理"
+        ])
+
+        bb_categories = [
+            ("🔥 帶狀極致壓縮", "🔥 帶狀極致壓縮 (準備發動)"),
+            ("🚀 突破布林上軌", "🚀 突破布林上軌 (強勢多頭)"),
+            ("🛡️ 貼近 20MA 中軌", "🛡️ 貼近 20MA 中軌 (回檔支撐)"),
+            ("💎 觸及布林下軌", "💎 觸及布林下軌 (超賣回歸)"),
+            ("⚖️ 常態通道整理", "⚖️ 常態通道內整理")
+        ]
+
+        for idx, (tab_title, bb_str_match) in enumerate(bb_categories):
+            with bb_tabs[idx]:
+                df_bb_sub = df_all[df_all['布林通道位階'] == bb_str_match].copy()
+                st.metric(f"{tab_title} 標的數", f"{len(df_bb_sub)} 筆")
+                st.dataframe(df_bb_sub[['台股代號', '公司名稱', '當前股價', '策略手法', '布林通道位階', '倉位狀態', '期望值 Expectancy', '七維戰術矩陣']], use_container_width=True, hide_index=True)
+
     else:
         st.info("💡 請先啟動掃描引擎。")
 
